@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Issue and renew through real Lego and Pebble, without public DNS or credentials."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+from urllib.request import urlopen
+
+os.chdir(Path(__file__).resolve().parent.parent)
+os.umask(0o077)
+images = dict(line.split('=', 1) for line in Path('integration/images.env').read_text().splitlines() if '_IMAGE=' in line)
+pebble = 'ghcr.io/letsencrypt/pebble@sha256:b436c398c723ca209129218e907a3c3fdcaeab71bc42e5bdef819645ad94ac37'
+wheel_url = ('https://files.pythonhosted.org/packages/16/93/167364f10194e374119b211e475ed8763d7591ae4f7001b304282dde5825/'
+             'dnslib-0.9.26-py3-none-any.whl')
+wheel_hash = 'e68719e633d761747c7e91bd241019ef5a2b61a63f56025939e144c841a70e0d'
+pod = 'mdservice-acme-' + secrets.token_hex(6)
+run = subprocess.run
+
+
+def execute(*args):
+    return run(args, check=True, capture_output=True)
+
+
+def provision(root):
+    with urlopen(wheel_url, timeout=30) as response:
+        wheel = response.read(1024 * 1024)
+    if hashlib.sha256(wheel).hexdigest() != wheel_hash:
+        raise SystemExit('Pinned test dependency did not match its digest.')
+    (root / 'dns.whl').write_bytes(wheel)
+    (root / 'token').write_text(secrets.token_hex(32))
+    (root / 'mail').write_text(json.dumps(dict(recipient=secrets.token_hex(8) + '@example.test')))
+    execute('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost',
+            '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1', '-keyout', root / 'endpoint.key', '-out', root / 'endpoint.crt')
+    config = dict(listenAddress='127.0.0.1:14000', managementListenAddress='127.0.0.1:15000',
+                  certificate='/test/endpoint.crt', privateKey='/test/endpoint.key', httpPort=5002, tlsPort=5001,
+                  profiles=dict(default=dict(description='Test', validityPeriod=7776000)))
+    (root / 'pebble.json').write_text(json.dumps(dict(pebble=config)))
+    execute('podman', 'pod', 'create', '--name', pod, '--network', 'none')
+    execute('podman', 'run', '-d', '--pod', pod, '--name', pod + '-ca', '-v', f'{root}:/test:ro,z',
+            '-e', 'PEBBLE_VA_NOSLEEP=1', '-e', 'PEBBLE_AUTHZREUSE=0', '-e', 'PEBBLE_WFE_NONCEREJECT=0',
+            pebble, '-config', '/test/pebble.json', '-dnsserver', '127.0.0.1:53')
+    execute('podman', 'run', '-d', '--pod', pod, '--name', pod + '-dns', '-v', f'{root}:/test:z',
+            '-v', f'{Path("integration/acme-zone.py").resolve()}:/zone.py:ro,z',
+            '-e', 'PYTHONPATH=/test/dns.whl', images['PLAYWRIGHT_IMAGE'], 'python3', '/zone.py')
+    deadline = time.monotonic() + 30
+    while not (root / 'counts').exists():
+        if time.monotonic() > deadline:
+            raise SystemExit('ACME test infrastructure unavailable.')
+        time.sleep(0.2)
+
+
+def drill(root):
+    cloud = runpy.run_path('operations/cloud')
+    state = cloud['certificate'].__globals__
+    domains = ('files.mdservice.test', '*.media.mdservice.test')
+    flags = []
+
+    def sandbox(command, **kwargs):
+        if command[0] != 'podman':
+            return run(command, **kwargs)
+        assert command[:3] == ['podman', 'run', '--rm'] and images['LEGO_IMAGE'] in command
+        # Keep the real provider, credential mounts, command, checks and deploy
+        # flow. Only the test CA, zone, loopback resolver and retry flags differ.
+        command[command.index('letsencrypt')] = 'https://127.0.0.1:14000/dir'
+        command[3:3] = ['--pod', pod, '-v', f'{root}/endpoint.crt:/server.pem:ro,z',
+                        '-e', 'LEGO_CA_CERTIFICATES=/server.pem', '-e', 'SSL_CERT_FILE=/server.pem',
+                        '-e', 'CLOUDFLARE_BASE_URL=http://127.0.0.1:8080/client/v4',
+                        '-e', 'CLOUDFLARE_PROPAGATION_TIMEOUT=15']
+        return run(command + ['--dns.resolvers', '127.0.0.1:53', '--no-random-sleep', *flags], **kwargs)
+
+    with patch.dict(state, ROOT=root, TOKEN=root / 'token', MAIL=root / 'mail', DOMAINS=domains), \
+            patch.dict(os.environ, SSL_CERT_FILE=str(root / 'issuer.pem')), patch('subprocess.run', sandbox):
+        cloud['certificate']()
+        cert = root / 'tls/cert.pem'
+        first = cert.read_bytes()
+        assert json.loads((root / 'counts').read_text()) == [2, 2, 0]
+        cloud['certificate']()
+        assert cert.read_bytes() == first
+        flags.append('--renew-force')
+        key = root / 'tls/key.pem'
+        original_key = key.read_bytes()
+        offline = root / 'offline'
+        offline.touch()
+        try:
+            cloud['certificate']()
+        except subprocess.CalledProcessError as failure:
+            assert failure.cmd[0] == 'podman'
+        else:
+            raise AssertionError('Renewal succeeded while DNS updates were disabled.')
+        assert cert.read_bytes() == first and key.read_bytes() == original_key
+        offline.unlink()
+        cloud['certificate']()
+        assert cert.read_bytes() != first
+        assert json.loads((root / 'counts').read_text()) == [4, 4, 0]
+        assert (root / 'tls/key.pem').stat().st_mode & 0o077 == 0
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    try:
+        provision(Path(tmp))
+        drill(Path(tmp))
+    except subprocess.CalledProcessError as error:
+        # The provider output may contain challenge data. Keep it private.
+        sys.exit(f'ACME drill failed at {error.cmd[0]} (exit {error.returncode}).')
+    finally:
+        run(['podman', 'pod', 'rm', '-f', pod], capture_output=True)
+print('Lego and Pebble passed DNS-01 issuance, wildcard verification, idempotence, failed renewal recovery and TXT cleanup.')
