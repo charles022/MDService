@@ -30,3 +30,22 @@ verify-gpu:
 
 doctor:
 	./operations/doctor
+
+.PHONY: commission verify-accounts verify-deployment verify-cloud verify-playback verify
+
+commission:
+	./operations/commission
+
+verify-accounts:
+	./integration/accounts
+
+verify-deployment:
+	./integration/quadlets
+
+verify-cloud:
+	./integration/cloud
+
+verify-playback:
+	./integration/playback
+
+verify: test verify-cloud verify-accounts verify-playback integration verify-backup verify-deployment

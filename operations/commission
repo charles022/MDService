@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+fail() { echo "$*" >&2; exit 1; }
+[[ $(hostname -s) == 7910 && $EUID != 0 ]] || fail 'Run on 7910 as the checkout owner.'
+for tool in sudo ip jq podman systemctl loginctl openssl curl firewall-cmd btrfs checkmodule semodule_package semanage rpm2cpio cpio unzip; do
+    command -v "$tool" >/dev/null || fail "Install the required host utility $tool."
+done
+[[ $(getenforce) == Enforcing && $(findmnt -no FSTYPE --mountpoint /data) == btrfs ]] ||
+    fail 'Verify enforcing SELinux and the Btrfs data mount.'
+[[ -f $HOME/code/fedora_init/module_dir/gpu_setup/model_containers.py ]] ||
+    fail 'Restore the maintained fedora_init GPU toolkit installer.'
+lan=$(ip -j -4 route get 1.1.1.1 | jq -er '.[0].prefsrc')
+device=$(ip -j -4 route get 1.1.1.1 | jq -er '.[0].dev')
+[[ $lan =~ ^[0-9.]+$ && $device =~ ^[a-zA-Z0-9._-]+$ ]] || fail 'Check the LAN route.'
+if [[ ${1:-} == --check ]]; then
+    echo 'Host utilities, storage mount, enforcing SELinux and an IPv4 route are present. No changes made.'
+    exit
+fi
+[[ $# == 0 && -t 0 && -t 1 ]] || fail 'Use a private local terminal for make commission.'
+git diff --quiet HEAD -- || fail 'Commission the committed release from a clean checkout.'
+sudo -v
+sudo operations/install-host
+revision=$(git rev-parse HEAD)
+[[ $(operations/as-service cat .release) == "$revision" ]] || fail 'An earlier release is active. Use the documented update procedure.'
+operations/as-service operations/cloud setup
+operations/as-service operations/cloud issue
+if ! operations/as-service test -f "state/router-$lan"; then
+    printf 'Reserve %s for 7910 (%s, MAC %s) on the router.\n' "$lan" "$device" "$(cat "/sys/class/net/$device/address")"
+    printf 'Forward public TCP 443 to %s TCP 8443. Leave TCP 80 and management ports closed.\n' "$lan"
+    read -r -p 'Type the reserved LAN address to confirm the router settings. ' confirmed
+    [[ $confirmed == "$lan" && $(ip -j -4 route get 1.1.1.1 | jq -er '.[0].prefsrc') == "$lan" ]] ||
+        fail 'Reservation unconfirmed or LAN address changed. Rerun commissioning.'
+    operations/as-service mkdir -p state
+    operations/as-service touch "state/router-$lan"
+fi
+operations/as-service operations/stack setup
+echo 'Private stack started. Router forwarding still requires independent off-LAN verification.'
+echo 'Enrollment and public DNS publication remain closed.'

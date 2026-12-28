@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+container=${MDS_NC:-mdservice-nextcloud}
+case "$container" in
+    mdservice-nextcloud|mdservice-lab-*-nextcloud) ;;
+    *) printf '%s\n' 'Provide an MDService Nextcloud container name.' >&2; exit 1 ;;
+esac
+exec podman exec --user www-data "$container" php /var/www/html/occ mdmedia:account "$@"

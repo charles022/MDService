@@ -14,9 +14,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -46,11 +48,6 @@ func main() {
 	if _, err := tls.LoadX509KeyPair(*cert, *key); err != nil {
 		log.Fatal(err)
 	}
-	var routes map[string]route
-	data, err := os.ReadFile(*config)
-	if err != nil || json.Unmarshal(data, &routes) != nil || routes == nil {
-		log.Fatal("invalid route table")
-	}
 	for _, authority := range []string{*filesHost, *filesUpstream} {
 		if err := checkAuthority(authority); err != nil {
 			log.Fatal(err)
@@ -60,34 +57,27 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	filesOrigin := "https://" + *filesHost
-	files := edge.Proxy(&url.URL{Scheme: "http", Host: *filesUpstream}, "")
-	origins := map[string]bool{}
-	handlers := map[string]http.Handler{*filesHost: edge.FilesPolicy(files)}
+	var current atomic.Pointer[routing]
 	manager := control.Client(*socket)
-	for id, rt := range routes {
-		if !regexp.MustCompile(`^[a-z][a-z0-9-]{1,62}$`).MatchString(id) || checkAuthority(rt.Host) != nil || checkAuthority(rt.Upstream) != nil || rt.Streams < 1 || handlers[rt.Host] != nil {
-			log.Fatal("invalid or duplicate household route")
+	load := func() error {
+		table, err := loadRoutes(*config, *filesHost, *filesUpstream, bindings, manager, current.Load())
+		if err == nil {
+			current.Store(table)
 		}
-		origin := "https://" + rt.Host
-		origins[origin] = true
-		proxy := edge.Proxy(&url.URL{Scheme: "http", Host: rt.Upstream}, filesOrigin)
-		media := bindings.BindMedia(proxy, false, filesOrigin+"/index.php/apps/mdmedia/", origin)
-		handlers[rt.Host] = edge.Guard(edge.LimitStreams(media, rt.Streams), func(ctx context.Context, r *http.Request) (uint64, error) {
-			uid, err := bindings.Identity(ctx, r)
-			if err != nil {
-				return 0, err
-			}
-			if uid == "" {
-				if edge.PublicMedia(r) {
-					return 1, nil
-				}
-				return 0, edge.ErrUnauthorized
-			}
-			return control.CheckRevision(ctx, manager, id, uid)
-		})
+		return err
 	}
-	bindings.BindPortal(files, origins)
+	if err := load(); err != nil {
+		log.Fatal(err)
+	}
+	reload := make(chan os.Signal, 1)
+	signal.Notify(reload, syscall.SIGHUP)
+	go func() {
+		for range reload {
+			if err := load(); err != nil {
+				log.Print("Cannot reload household routes. Previous table retained.")
+			}
+		}
+	}()
 	deviceSocket, err := listenDevices(*devices)
 	if err != nil {
 		log.Fatal(err)
@@ -102,7 +92,7 @@ func main() {
 			return &pair, err
 		}},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if handler := handlers[r.Host]; handler != nil {
+			if handler := current.Load().handlers[r.Host]; handler != nil {
 				handler.ServeHTTP(w, r)
 				return
 			}
@@ -156,4 +146,52 @@ func checkAuthority(authority string) error {
 		return fmt.Errorf("invalid authority %q", authority)
 	}
 	return nil
+}
+
+type routing struct {
+	routes   map[string]route
+	handlers map[string]http.Handler
+}
+
+// Publish a complete table in one step. Unchanged households retain in-flight
+// checks, stream accounting, browser bindings and paired devices.
+func loadRoutes(config, filesHost, filesUpstream string, bindings *edge.BrowserBindings, manager *http.Client, previous *routing) (*routing, error) {
+	var routes map[string]route
+	data, err := os.ReadFile(config)
+	if err != nil || json.Unmarshal(data, &routes) != nil || routes == nil {
+		return nil, errors.New("invalid route table")
+	}
+	filesOrigin := "https://" + filesHost
+	files := edge.Proxy(&url.URL{Scheme: "http", Host: filesUpstream}, "")
+	origins := map[string]bool{}
+	handlers := map[string]http.Handler{filesHost: edge.FilesPolicy(files)}
+
+	for id, rt := range routes {
+		if !regexp.MustCompile(`^[a-z][a-z0-9-]{1,62}$`).MatchString(id) || checkAuthority(rt.Host) != nil || checkAuthority(rt.Upstream) != nil || rt.Streams < 1 || handlers[rt.Host] != nil {
+			return nil, errors.New("invalid or duplicate household route")
+		}
+		origin := "https://" + rt.Host
+		origins[origin] = true
+		if previous != nil && previous.routes[id] == rt {
+			handlers[rt.Host] = previous.handlers[rt.Host]
+			continue
+		}
+		proxy := edge.Proxy(&url.URL{Scheme: "http", Host: rt.Upstream}, filesOrigin)
+		media := bindings.BindMedia(proxy, filesOrigin+"/index.php/apps/mdmedia/", origin)
+		handlers[rt.Host] = edge.Guard(edge.LimitStreams(media, rt.Streams), func(ctx context.Context, r *http.Request) (uint64, error) {
+			uid, err := bindings.Identity(ctx, r)
+			if err != nil {
+				return 0, err
+			}
+			if uid == "" {
+				if edge.PublicMedia(r) {
+					return 1, nil
+				}
+				return 0, edge.ErrUnauthorized
+			}
+			return control.CheckRevision(ctx, manager, id, uid)
+		})
+	}
+	bindings.BindPortal(files, origins)
+	return &routing{routes, handlers}, nil
 }

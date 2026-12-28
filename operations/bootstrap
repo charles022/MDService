@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Initialize private applications using only the local container interfaces."""
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import time
+
+os.umask(0o077)
+prefix = os.environ.get("MDS_LAB_PREFIX", "mdservice")
+lab = prefix != "mdservice"
+if lab and not re.fullmatch("mdservice-lab-[a-zA-Z0-9]+", prefix):
+    sys.exit("Invalid disposable environment.")
+base = Path(os.environ["MDS_LAB_DIR"]) if lab else Path.home()
+nc = prefix + "-nextcloud"
+manager = prefix + "-manager"
+files = os.environ["FILES_ORIGIN"] if lab else "https://files.morandata.com"
+stage = "private application readiness"
+
+
+def execute(*command, data=b""):
+    result = subprocess.run(command, input=data, capture_output=True, check=True)
+    return result.stdout
+
+
+def occ(*args):
+    # Neither client nor SMTP secrets may appear in process listings.
+    code = """$argv=$_SERVER['argv']=json_decode(stream_get_contents(STDIN),true,flags:JSON_THROW_ON_ERROR);
+              require '/var/www/html/console.php';"""
+    return execute("podman", "exec", "-i", "--user", "www-data", nc, "php", "-r", code,
+                   data=json.dumps(["occ", *args]).encode())
+
+
+def wait(probe):
+    deadline = time.monotonic() + 240
+    while True:
+        try:
+            if probe():
+                return
+        except (ValueError, subprocess.CalledProcessError):
+            pass
+        if time.monotonic() > deadline:
+            raise TimeoutError
+        time.sleep(1)
+
+
+def nextcloud():
+    global stage
+    wait(lambda: json.loads(occ("status", "--output=json"))["installed"])
+    if json.loads(occ("status", "--output=json"))["versionstring"] != "35.0.4":
+        sys.exit("Unverified Nextcloud version.")
+    for app in ("oidc", "mdmedia"):
+        stage = f"enabling {app}"
+        occ("app:enable", app)
+    stage = "Nextcloud Files policy"
+    execute("operations/files-policy", nc)
+    values = {
+        "mdmedia.event_socket": "/events/events.sock",
+        "mdmedia.device_socket": "/devices/devices.sock",
+        "mdmedia.storage_reserve": "/budget/reserve",
+        "allow_local_remote_servers": False,
+        "appstoreenabled": False,
+        "updatechecker": False,
+        "loglevel": 2,
+        "skeletondirectory": "",
+    }
+    if lab:
+        values["default_certificates_bundle_path"] = "/etc/ssl/certs/ca-certificates.crt"
+    else:
+        smtp = json.loads((base / "secrets/smtp.json").read_text())
+        sender, domain = smtp["sender"].split("@")
+        values.update(mail_smtpmode="smtp", mail_smtphost=smtp["host"], mail_smtpport=smtp["port"],
+                      mail_smtpauth=True, mail_smtpname=smtp["username"], mail_smtppassword=smtp["password"],
+                      mail_smtpsecure="ssl" if smtp["port"] == 465 else "tls",
+                      mail_from_address=sender, mail_domain=domain)
+    for key, value in values.items():
+        stage = f"configuring {key}"
+        kind = {str: "string", int: "integer", bool: "boolean"}[type(value)]
+        occ("config:system:set", key, "--type", kind, "--value", value if kind == "string" else json.dumps(value))
+
+
+def jellyfin(house):
+    global stage
+    if not re.fullmatch("[a-z][a-z0-9-]{1,62}", house):
+        sys.exit("Invalid household.")
+    store = base / "secrets/households" / (house + ".json")
+    config = json.loads(store.read_text())
+    url = config["url"]
+    if url != f"http://{prefix}-jellyfin-{house}:8096":
+        sys.exit("Unexpected private media address.")
+    origin = json.loads(occ("config:app:get", "mdmedia", "household_origins"))[house]
+    if not lab and origin != f"https://{house}.media.morandata.com":
+        sys.exit("Unexpected media authority.")
+    token = ""
+
+    def request(path, body=None, *, absolute=False):
+        auth = 'MediaBrowser Client="MoranData", Device="Provisioning", DeviceId="operator", Version="1"'
+        if token and not absolute:
+            auth += f', Token="{token}"'
+        args = ["podman", "exec", "-i", manager, "curl", "-fsS", "--max-time", "15", "--config", "-"]
+        params = ["header = " + json.dumps("Authorization: " + auth)]
+        if body is not None:
+            params += ["header = Content-Type:application/json", "data = " + json.dumps(json.dumps(body))]
+        if lab and absolute:
+            args += ["--cacert", "/etc/ssl/certs/ca-certificates.crt"]
+        try:
+            raw = execute(*args, path if absolute else url + path, data=("\n".join(params) + "\n").encode())
+        except subprocess.CalledProcessError as error:
+            if not absolute:
+                code = re.search(rb"returned error: (\d+)", error.stderr)
+                if code:
+                    sys.exit(f"Jellyfin {path} returned HTTP {code[1].decode()}.")
+            raise
+        return json.loads(raw) if raw else None
+
+    wait(lambda: request("/System/Info/Public"))
+    info = request("/System/Info/Public")
+    if info["Version"] not in ("12.4.0", "12.4"):
+        sys.exit("Unverified Jellyfin version.")
+    if not info.get("StartupWizardCompleted"):
+        stage = "Jellyfin startup wizard"
+        request("/Startup/FirstUser")
+        request("/Startup/Configuration", dict(UICulture="en-US", MetadataCountryCode="US", PreferredMetadataLanguage="en"))
+        request("/Startup/User", dict(Name=config["username"], Password=config["password"]))
+        request("/Startup/RemoteAccess", dict(EnableRemoteAccess=True, EnableAutomaticPortMapping=False))
+        request("/Startup/Complete", {})
+    stage = "private Jellyfin login"
+    token = request("/Users/AuthenticateByName", dict(Username=config["username"], Pw=config["password"]))["AccessToken"]
+    if not lab:
+        stage = "NVIDIA transcoding configuration"
+        options = request("/System/Configuration/encoding")
+        options.update(HardwareAccelerationType="nvenc", EnableHardwareEncoding=True,
+                       HardwareDecodingCodecs=["h264", "hevc", "mpeg2video", "vp9"])
+        request("/System/Configuration/encoding", options)
+        if request("/System/Configuration/encoding")["HardwareAccelerationType"] != "nvenc":
+            sys.exit("Hardware transcoding is unavailable.")
+    stage = "Nextcloud issuer discovery"
+    issuer = request(files + "/.well-known/openid-configuration", absolute=True)["issuer"]
+    if not issuer.startswith(files + "/") and issuer != files:
+        sys.exit("Unexpected OIDC issuer.")
+    if "plugin" not in config:
+        provider = dict(ProviderId="morandata", DisplayName="MoranData", Authority=issuer,
+                        ClientId=secrets.token_hex(24), ClientSecret=secrets.token_hex(24),
+                        Scopes="openid profile email groups", AllowLoopbackAuthority=False, SyncProfileImage=False)
+        config["plugin"] = dict(ServerBaseUrl=origin, AllowedGroups=[house], Providers=[provider])
+        temp = store.with_suffix(".new")
+        temp.write_text(json.dumps(config))
+        temp.replace(store)
+    provider = config["plugin"]["Providers"][0]
+    stage = "Nextcloud OIDC registration"
+    # Plugin 2.2 can revoke every device on back-channel logout. The gateway
+    # checks each browser grant against the active portal session instead.
+    clients = json.loads(occ("oidc:list"))
+    if not any(c["client_id"] == provider["ClientId"] for c in clients):
+        occ("oidc:create", "MoranData Media " + house, origin + "/sso/OIDC/Callback/morandata",
+            "--client_id", provider["ClientId"], "--client_secret", provider["ClientSecret"], "--token_type", "jwt",
+            "--allowed_scopes", provider["Scopes"])
+    stage = "Jellyfin OIDC provider"
+    if "morandata" not in json.dumps(request("/sso/OIDC/Providers")):
+        request("/Plugins/e1c020c5-3972-4b7b-9538-ee4934cc902c/Configuration",
+                dict(config["plugin"], RoleMappings=[]))
+    if "morandata" not in json.dumps(request("/sso/OIDC/Providers")):
+        sys.exit("Jellyfin provider unavailable.")
+
+
+try:
+    if sys.argv[1:] == ["nextcloud"]:
+        nextcloud()
+    elif len(sys.argv) == 3 and sys.argv[1] == "jellyfin":
+        jellyfin(sys.argv[2])
+    else:
+        sys.exit("Usage: bootstrap nextcloud | jellyfin HOUSEHOLD")
+except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as err:
+    sys.exit(f"Bootstrap failed during {stage} ({type(err).__name__}).")

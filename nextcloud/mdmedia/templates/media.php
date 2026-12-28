@@ -13,6 +13,7 @@ $player = $_['player'];
 			<nav aria-label="Media controls">
 				<a class="button primary" href="<?php p($_['connect']); ?>">Connect Media</a>
 				<a class="button" href="<?php p($origin . '/sso/OIDC/QuickConnect/morandata'); ?>">Pair a device</a>
+				<a class="button" href="<?php p(\OCP\Server::get(\OCP\IURLGenerator::class)->linkToRoute('mdmedia.account.settings')); ?>">Household</a>
 			</nav>
 		<?php endif; ?>
 	</header>

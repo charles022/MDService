@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Build outside the live application tree. Run during setup or a stopped update.
+set -euo pipefail
+umask 077
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source integration/images.env
+destination=$(realpath -m -- "${1:?provide asset directory}")
+mkdir -p "$destination"
+build=$(mktemp -d "$destination/.build-XXXXXXXX")
+trap 'rm -rf -- "$build"' EXIT
+fetch() {
+    local url=$1 digest=$2 name=$3
+    curl --proto '=https' --fail --silent --show-error --location --retry 2 --output "$build/$name" "$url"
+    printf '%s  %s\n' "$digest" "$build/$name" | sha256sum --check --status
+}
+fetch https://github.com/H2CK/oidc/releases/download/2.6.5/oidc-2.6.5.tar.gz \
+    e5a4e1804d6d824623677e222a93a5820e2ed38644ab93f0f3778217480ed2b4 oidc.tar.gz
+tar -xzf "$build/oidc.tar.gz" -C "$build"
+fetch https://github.com/aussierk/jellyfin-plugin-oidc/releases/download/v2.2.0.0/oidc-rbac.zip \
+    30507698ad9f91119734768ee3b8792f7580793e375cc65a87677121f0ab6f35 oidc.zip
+plugin=SSO-OIDC-Authentication_2.2.0.0
+unzip -q "$build/oidc.zip" -d "$build/$plugin"
+cp -R nextcloud/{package.json,package-lock.json,src,mdmedia} "$build/"
+podman run --rm -v "$build:/build:z" -w /build "$NODE_IMAGE" \
+    sh -ec 'npm ci --ignore-scripts --no-audit --no-fund --loglevel error && npm run build'
+for name in oidc mdmedia "$plugin"; do
+    chmod -R a+rX "$build/$name"
+    if [[ -d "$destination/$name" ]]; then
+        mv "$destination/$name" "$build/old-$name"
+    fi
+    mv "$build/$name" "$destination/$name"
+done

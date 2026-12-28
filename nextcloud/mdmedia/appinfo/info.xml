@@ -12,6 +12,9 @@
 	<dependencies>
 		<nextcloud min-version="35" max-version="35"/>
 	</dependencies>
+	<commands>
+		<command>OCA\MDMedia\Command\Account</command>
+	</commands>
 	<navigations>
 		<navigation>
 			<name>Media</name>

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Only for generated identities in an isolated lab. Production enrollment uses
+# invitations and TOTP, never a password-only user imported from the operator.
+set -euo pipefail
+container=$1
+shift
+[[ "$container" == mdservice-lab-*-nextcloud && $# -ge 3 ]]
+exec podman exec --user www-data "$container" php -r '
+require "/var/www/html/lib/base.php";
+use OCA\MDMedia\Service\Registry;
+use OCP\Server;
+[$program, $id, $origin] = $argv;
+$uids = array_slice($argv, 3);
+$groups = Server::get(OCP\IGroupManager::class);
+if (!$groups->groupExists($id) || !str_ends_with((string)parse_url($origin, PHP_URL_HOST), ".mdservice.test")) {
+    exit(1);
+}
+foreach ($uids as $uid) {
+    if (!preg_match("/^member-[0-9a-f]{12,24}$/D", $uid) || !$groups->isInGroup($uid, $id)) {
+        exit(1);
+    }
+}
+Server::get(Registry::class)->change(function (array &$houses) use ($id, $origin, $uids) {
+    if (!isset($houses[$id]) || $houses[$id]["members"] || $houses[$id]["invites"]
+        || $houses[$id]["origin"] !== $origin || $houses[$id]["seats"] < count($uids)) {
+        exit(1);
+    }
+    $houses[$id]["owner"] = $uids[0];
+    $houses[$id]["members"] = array_fill_keys($uids, "active");
+});
+' -- "$@"

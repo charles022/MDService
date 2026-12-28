@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Isolated admission, two-factor, membership and quota drill. No published ports.
+set -euo pipefail
+umask 077
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source integration/images.env
+lab=$(mktemp -d)
+pod=mdservice-lab-accounts-${lab##*.}
+nc=$pod-nextcloud
+export MDS_NC=$nc
+stage=setup
+
+cleanup() {
+    local status=$?
+    if ((status)); then echo "Account drill failed during $stage." >&2; fi
+    podman pod rm -f "$pod" >/dev/null 2>&1 || true
+    podman network rm "$pod" >/dev/null 2>&1 || true
+    podman volume rm "$pod-db" "$pod-redis" "$pod-web" >/dev/null 2>&1 || true
+    podman unshare rm -rf -- "$lab"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+occ() { podman exec -u www-data "$nc" php occ "$@"; }
+wait_for() {
+    local deadline=$((SECONDS+240))
+    until "$@" >/dev/null 2>&1; do
+        ((SECONDS < deadline)) || return 1
+        sleep 1
+    done
+}
+application_ready() {
+    podman exec "$nc" curl -fsS http://127.0.0.1/status.php | jq -e '.installed and .versionstring=="35.0.4"'
+}
+mkdir -p "$lab"/{browser,io,devices,tls}
+podman unshare chown 0:33 "$lab/devices"
+chmod 0750 "$lab/devices"
+cp integration/mailbox.php "$lab/io/"
+echo "$((128<<30))" > "$lab/io/reserve"
+chmod 0755 "$lab/io"
+chmod 0644 "$lab/io/"*
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=account-test \
+    -addext 'subjectAltName=IP:127.0.0.1' -keyout "$lab/tls/key" -out "$lab/tls/crt" >/dev/null 2>&1
+echo '{}' > "$lab/tls/routes"
+printf 'POSTGRES_DB=nextcloud\nPOSTGRES_USER=mdservice\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > "$lab/db.env"
+cp "$lab/db.env" "$lab/nc.env"
+printf '%s\n' "NEXTCLOUD_ADMIN_USER=operator-$(openssl rand -hex 8)" "NEXTCLOUD_ADMIN_PASSWORD=$(openssl rand -hex 24)" \
+    'POSTGRES_HOST=127.0.0.1' 'REDIS_HOST=127.0.0.1' 'NEXTCLOUD_TRUSTED_DOMAINS=127.0.0.1:18443' \
+    'OVERWRITEHOST=127.0.0.1:18443' 'OVERWRITEPROTOCOL=https' 'OVERWRITECLIURL=https://127.0.0.1:18443' >> "$lab/nc.env"
+stage=containers
+podman network create --internal "$pod" >/dev/null
+podman pod create --network "$pod" --name "$pod" >/dev/null
+podman run -d --pod "$pod" --name "$pod-db" --env-file "$lab/db.env" -v "$pod-db:/var/lib/postgresql/data" "$POSTGRES_IMAGE" >/dev/null
+podman run -d --pod "$pod" --name "$pod-redis" -v "$pod-redis:/data" "$REDIS_IMAGE" >/dev/null
+podman run -d --pod "$pod" --name "$pod-gateway" -v "$PWD:/src:ro,z" -v "$lab/tls:/tls:ro,z" -v "$lab/devices:/devices:z" \
+    -w /src "$GO_IMAGE" bash -ec 'go build -o /tmp/mdgateway ./cmd/mdgateway
+        exec /tmp/mdgateway -cert /tls/crt -key /tls/key -state /tmp/devices.json -devices /devices/devices.sock \
+            -config /tls/routes -control /tmp/control.sock -files-host 127.0.0.1:18443' >/dev/null
+wait_for podman exec "$pod-db" pg_isready -h 127.0.0.1 -U mdservice
+podman run -d --pod "$pod" --name "$nc" -v "$pod-web:/var/www/html" \
+    -v "$PWD/nextcloud/mdmedia:/var/www/html/custom_apps/mdmedia:ro,z" -v "$lab/devices:/devices:ro,z" \
+    -v "$lab/io:/io:z" --env-file "$lab/nc.env" "$NEXTCLOUD_IMAGE" >/dev/null
+stage=playwright
+cp integration/accounts.cjs "$lab/browser/"
+podman run --rm -e "PLAYWRIGHT_VERSION=$PLAYWRIGHT_VERSION" -v "$lab/browser:/browser:z" -w /browser "$PLAYWRIGHT_IMAGE" \
+    bash -ec 'npm install --no-save --ignore-scripts --no-update-notifier --loglevel error "playwright@$PLAYWRIGHT_VERSION" >/dev/null'
+stage=nextcloud
+wait_for application_ready
+wait_for test -S "$lab/devices/devices.sock"
+podman exec -d "$nc" php /io/mailbox.php >/dev/null
+wait_for test -f "$lab/io/ready"
+occ app:enable mdmedia >/dev/null
+MDS_REQUIRE_2FA=1 operations/files-policy "$nc"
+for setting in mail_from_address=testing mail_domain=mdservice.test mail_smtpmode=smtp mail_smtphost=127.0.0.1 mail_smtpport=2525 \
+    mdmedia.device_socket=/devices/devices.sock mdmedia.storage_reserve=/io/reserve mdmedia.enrollment_gate=/io/enrollment-open; do
+    occ config:system:set "${setting%%=*}" --value="${setting#*=}" >/dev/null
+done
+stage=household
+membermail="tester-$(openssl rand -hex 8)@mdservice.test"
+house="family-$(openssl rand -hex 5)"
+for attempt in 1 2; do
+    operations/accounts create "$house" "https://$house.mdservice.test" 1000000 2 1 >/dev/null
+done
+if operations/accounts create "other-$house" "https://other-$house.mdservice.test" "$((1<<40))" 1 1 >/dev/null; then
+    echo 'Global allocation ceiling was not enforced.' >&2
+    exit 1
+fi
+if operations/accounts owner "$house" "$membermail" >/dev/null; then
+    echo 'Enrollment must be closed by default.' >&2
+    exit 1
+fi
+stage=invitation
+occ config:system:set mdmedia.enrollment --type boolean --value=true >/dev/null
+if operations/accounts owner "$house" "$membermail" >/dev/null; then
+    echo 'Enrollment must require the host readiness marker.' >&2
+    exit 1
+fi
+install -m 0644 /dev/null "$lab/io/enrollment-open"
+operations/accounts owner "$house" "$membermail" >/dev/null
+podman exec --user www-data "$nc" php -r '
+    require "/var/www/html/lib/base.php";
+    $invites = OCP\Server::get(OCA\MDMedia\Service\Invitations::class);
+    $registry = OCP\Server::get(OCA\MDMedia\Service\Registry::class);
+    $registry->change(function (array &$houses) {
+        foreach ($houses as &$house) {
+            foreach ($house["invites"] as &$entry) {
+                $entry["expires"] = time() - 1;
+            }
+        }
+    });
+    try {
+        $invites->redeem(file_get_contents("/io/invitation"), bin2hex(random_bytes(24)));
+        exit(1);
+    } catch (DomainException $error) {
+        if (!str_contains($error->getMessage(), "expired")) exit(1);
+    }
+'
+operations/accounts owner "$house" "$membermail" >/dev/null
+echo 'Verified repeatable household creation, 1 TiB allocation cap, closed enrollment and expiration.'
+stage=browser
+podman run --rm --pod "$pod" -v "$lab/browser:/browser:z" -v "$lab/io:/io:z" \
+    -w /browser -e OWNER_EMAIL="$membermail" "$PLAYWRIGHT_IMAGE" node accounts.cjs
+if [[ ${MDS_CAPTURE:-0} == 1 ]]; then
+    mkdir -p .artifacts
+    for image in "$lab/browser/"*.png; do cp "$image" ".artifacts/$pod-${image##*/}"; done
+fi
+stage=retention
+if operations/accounts create "$house" "https://$house.mdservice.test" 1024 2 1 >/dev/null; then
+    echo 'Household shrink would underfund retained files.' >&2
+    exit 1
+fi
+podman exec --user www-data "$nc" php -r '
+    require "/var/www/html/lib/base.php";
+    $registry = OCP\Server::get(OCA\MDMedia\Service\Registry::class);
+    $accounts = OCP\Server::get(OCP\Accounts\IAccountManager::class);
+    $verified = 0;
+    $retained = false;
+    foreach ($registry->read() as $id => $house) {
+        foreach ($house["members"] as $uid => $state) {
+            $user = OCP\Server::get(OCP\IUserManager::class)->get($uid);
+            $email = $accounts->getAccount($user)->getProperty(OCP\Accounts\IAccountManager::PROPERTY_EMAIL);
+            if ($email->getLocallyVerified() === OCP\Accounts\IAccountManager::VERIFIED) $verified++;
+            if ($state === "removed" && !$user->isEnabled() && !OCP\Server::get(OCP\IGroupManager::class)->isInGroup($uid, $id)) {
+                foreach (glob($user->getHome() . "/files/*.bin") as $file) {
+                    if (filesize($file) === 20000) $retained = true;
+                }
+            }
+        }
+    }
+    if (!$retained || $verified !== 2) exit(1);
+'
+echo 'Verified local email confirmation, revoked membership and retained private files.'

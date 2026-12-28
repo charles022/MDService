@@ -169,12 +169,12 @@ func (b *BrowserBindings) remove(portal string) {
 	}
 }
 
-func (b *BrowserBindings) BindMedia(proxy *httputil.ReverseProxy, allowLabOperator bool, returnTo, origin string) http.Handler {
+func (b *BrowserBindings) BindMedia(proxy *httputil.ReverseProxy, returnTo, origin string) http.Handler {
 	modify := proxy.ModifyResponse
 	rewrite := proxy.Rewrite
 	proxy.Rewrite = func(request *httputil.ProxyRequest) {
 		rewrite(request)
-		if _, issue := tokenIssue(request.Out, allowLabOperator); issue {
+		if _, issue := tokenIssue(request.Out); issue {
 			request.Out.Header.Set("Accept-Encoding", "identity")
 		}
 	}
@@ -182,7 +182,7 @@ func (b *BrowserBindings) BindMedia(proxy *httputil.ReverseProxy, allowLabOperat
 		if err := modify(response); err != nil {
 			return err
 		}
-		browser, issue := tokenIssue(response.Request, allowLabOperator)
+		browser, issue := tokenIssue(response.Request)
 		if !issue || response.StatusCode != http.StatusOK {
 			return nil
 		}
@@ -228,7 +228,7 @@ func (b *BrowserBindings) BindMedia(proxy *httputil.ReverseProxy, allowLabOperat
 		}
 		key := sha256.Sum256([]byte(issued.AccessToken))
 		b.credentials[key] = grant
-		if !browser && !allowLabOperator {
+		if !browser {
 			if err := b.save(); err != nil {
 				delete(b.credentials, key)
 				return err
@@ -276,7 +276,7 @@ func (b *BrowserBindings) BindMedia(proxy *httputil.ReverseProxy, allowLabOperat
 	})
 }
 
-func tokenIssue(request *http.Request, allowLabOperator bool) (browser, issue bool) {
+func tokenIssue(request *http.Request) (browser, issue bool) {
 	if request.Method != http.MethodPost {
 		return false, false
 	}
@@ -285,8 +285,6 @@ func tokenIssue(request *http.Request, allowLabOperator bool) (browser, issue bo
 		return true, true
 	case "/users/authenticatewithquickconnect":
 		return false, true
-	case "/users/authenticatebyname":
-		return false, allowLabOperator
 	default:
 		return false, false
 	}

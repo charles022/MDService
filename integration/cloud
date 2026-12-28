@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Exercise the update planner and certificate handoff without an external account."""
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+import subprocess
+import tempfile
+from unittest.mock import patch
+
+os.chdir(Path(__file__).resolve().parent.parent)
+cloud = runpy.run_path("operations/cloud")
+scope = cloud["changes"].__globals__
+domains = cloud["DOMAINS"]
+token = secrets.token_hex()
+address = ".".join(str(secrets.randbelow(250) + 1) for _ in range(4))
+records = {name: [] for name in domains}
+
+
+def api(value, path):
+    assert value == token and path.startswith("/records?name=")
+    return records[path.split("=")[-1]]
+
+
+def plan():
+    return cloud["changes"](token, "/records", address)
+
+
+with patch.dict(scope, api=api):
+    new = plan()
+    assert len(new) == 2
+    for path, record in new:
+        assert path == "/records" and record["proxied"] is False
+        records[record["name"]].append(dict(record, id=secrets.token_hex()))
+    assert not plan()
+    records[domains[0]][0]["proxied"] = True
+    assert len(plan()) == 1 and plan()[0][0].startswith("/records/")
+    del records[domains[-1]][0]["comment"]
+    try:
+        plan()
+        raise AssertionError("unmanaged record accepted")
+    except SystemExit:
+        pass
+
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    write = cloud["write"]
+    write(root / "token", token.encode())
+    assert cloud["read"](root / "token") == token
+    write(root / "mail", json.dumps(dict(recipient=secrets.token_hex() + "@example.invalid")).encode())
+    certs = root / "acme/certificates"
+    certs.mkdir(parents=True)
+    cert = certs / (domains[0] + ".crt")
+    key = certs / (domains[0] + ".key")
+    run = subprocess.run
+    image = next(line.split("=", 1)[1] for line in Path("integration/images.env").read_text().splitlines()
+                 if line.startswith("LEGO_IMAGE="))
+    help_text = run(["podman", "run", "--rm", "--network", "none", image, "run", "--help"],
+                    check=True, capture_output=True, text=True).stdout
+
+    def mock_run(command, **kwargs):
+        if command[0] != "podman":
+            return run(command, **kwargs)
+        assert token not in repr(command) and image in command
+        assert "CF_DNS_API_TOKEN_FILE=/token" in command
+        for arg in command[command.index(image) + 2:]:
+            if arg.startswith("--"):
+                assert arg in help_text
+        run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+             "-subj", "/CN=Temporary-Test", "-addext", "subjectAltName=DNS:" + ",DNS:".join(domains),
+             "-keyout", key, "-out", cert], check=True, capture_output=True)
+
+    with patch.dict(scope, ROOT=root, MAIL=root / "mail", TOKEN=root / "token"), \
+            patch.dict(os.environ, SSL_CERT_FILE=str(cert)), patch("subprocess.run", mock_run):
+        cloud["certificate"]()
+        first = (root / "tls/cert.pem").read_bytes()
+        cloud["certificate"]()
+        assert first != (root / "tls/cert.pem").read_bytes()
+        assert (root / "tls/key.pem").stat().st_mode & 0o077 == 0
+print("Offline DNS creation, conflict refusal, update, pinned Lego options and simulated certificate rotation passed.")

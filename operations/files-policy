@@ -13,11 +13,22 @@ set_core() { occ config:app:set core "$1" --value "$2" >/dev/null; }
 set_core shareapi_allow_links no
 set_core shareapi_allow_public_upload no
 set_core shareapi_allow_resharing no
+set_core shareapi_allow_group_sharing no
+set_core shareapi_restrict_user_enumeration_full_match no
+set_core shareapi_restrict_user_enumeration_full_match_email no
+set_core shareapi_restrict_user_enumeration_full_match_user_id no
+set_core shareapi_restrict_user_enumeration_full_match_displayname no
 set_core shareapi_only_share_with_group_members yes
 set_core shareapi_only_share_with_group_members_exclude_group_list '[]'
 set_core shareapi_allow_share_dialog_user_enumeration yes
 set_core shareapi_restrict_user_enumeration_to_group yes
 occ config:system:set profile.enabled --type boolean --value false >/dev/null
+occ config:system:set allow_user_to_change_email --type boolean --value false >/dev/null
+occ config:system:set skeletondirectory --value="" >/dev/null
+occ theming:config name MoranData >/dev/null
+occ theming:config slogan "Private files and media" >/dev/null
+occ theming:config color "#15575A" >/dev/null
+occ theming:config url "https://morandata.com" >/dev/null
 occ config:system:set defaultapp --value files >/dev/null
 occ config:app:set dav system_addressbook_exposed --type boolean --value false >/dev/null
 for key in outgoing_server2server_share_enabled incoming_server2server_share_enabled outgoing_server2server_group_share_enabled incoming_server2server_group_share_enabled lookupServerEnabled lookupServerUploadEnabled; do
@@ -28,7 +39,9 @@ for app in circles contactsinteraction federation sharebymail related_resources 
         occ app:disable "$app" >/dev/null
     fi
 done
-if ! "$lab"; then
+if ! "$lab" || [[ ${MDS_REQUIRE_2FA:-0} == 1 ]]; then
     occ app:enable twofactor_totp >/dev/null
+    occ app:enable twofactor_backupcodes >/dev/null
+    occ config:system:set token_auth_enforced --type boolean --value true >/dev/null
     occ twofactorauth:enforce --on >/dev/null
 fi
