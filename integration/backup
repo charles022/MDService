@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source integration/images.env
+
+test_dir=$(mktemp -d)
+cleanup() { python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$test_dir"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$test_dir/repository" "$test_dir/source" "$test_dir/drivers"
+podman run --rm --network none --entrypoint sh "$RESTIC_IMAGE" -c 'cat "$(command -v restic)"' > "$test_dir/drivers/restic"
+chmod 700 "$test_dir/drivers/restic"
+export MDS_RESTIC_BIN="$test_dir/drivers/restic"
+openssl rand -hex 32 > "$test_dir/password"
+dd if=/dev/urandom of="$test_dir/source/payload" bs=64K count=3 status=none
+ln "$test_dir/source/payload" "$test_dir/source/hardlink"
+operations/backup "$test_dir/repository" "$test_dir/password" init >/dev/null
+operations/backup "$test_dir/repository" "$test_dir/password" save "$test_dir/source" >/dev/null
+operations/backup "$test_dir/repository" "$test_dir/password" check >/dev/null
+operations/backup "$test_dir/repository" "$test_dir/password" restore latest "$test_dir/restore" >/dev/null
+restored="$test_dir/restore$test_dir/source"
+cmp "$test_dir/source/payload" "$restored/payload"
+[[ "$restored/payload" -ef "$restored/hardlink" ]]
+printf 'Encrypted Restic backup, full integrity check, verified restore and hard-link preservation passed.\n'

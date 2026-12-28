@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source integration/images.env
+
+lab=$(mktemp -d)
+pod="mdservice-lab-${lab##*.}"
+port=${MDS_LAB_PORT:-18443}
+files_host="files.mdservice.test:$port"
+media_host="media.mdservice.test:$port"
+files="https://$files_host"
+media="https://$media_host"
+gateway="$pod-gateway"
+nextcloud="$pod-nextcloud"
+jellyfin="$pod-jellyfin"
+database="$pod-postgres"
+browser="$pod-browser"
+volumes=("$pod-db" "$pod-redis" "$pod-web" "$pod-cache")
+
+cleanup() {
+    local status=$?
+    if (( status )); then
+        printf 'Integration failed during %s.\n' "$stage" >&2
+        if [[ "$stage" == browser ]]; then
+            podman logs "$gateway" 2>&1 | awk '/Jellyfin back-channel logout HTTP [0-9]+$/ {print}' >&2 || true
+            podman logs "$jellyfin" 2>&1 | awk '
+                /decision=backchannel-logout/ {
+                    if ($0 ~ /revoked=all/) print "Jellyfin recorded a user-wide back-channel logout."
+                    else if ($0 ~ /revoked=0/) print "Jellyfin recorded back-channel logout without revocation."
+                    else print "Jellyfin recorded back-channel device revocation."
+                }
+                /back-channel logout token invalid/ { print "Jellyfin rejected the back-channel logout token." }
+            ' >&2 || true
+            podman exec "$nextcloud" cat /var/www/html/data/nextcloud.log 2>/dev/null | jq -r '
+                select(.app == "oidc" and ((.message | type) == "string") and (.message | test("Back-Channel"; "i"))) |
+                if (.exception.Message // "" | test("certificate"; "i"))
+                    then "Nextcloud could not verify the back-channel TLS certificate."
+                elif (.exception.Message // "" | test("timed out"; "i"))
+                    then "Nextcloud timed out connecting to the back-channel endpoint."
+                else (.message | sub(":.*"; ""))
+                end
+            ' >&2 || true
+        fi
+    fi
+    podman pod rm -f "$pod" >/dev/null 2>&1 || true
+    podman network rm "$pod" >/dev/null 2>&1 || true
+    podman volume rm "${volumes[@]}" >/dev/null 2>&1 || true
+    rm -rf -- "$lab"
+}
+stage=preflight
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+[[ "$port" =~ ^[0-9]+$ ]] && (( port > 1024 && port <= 65535 ))
+[[ $(podman info --format '{{.Host.Security.Rootless}}') == true ]]
+mkdir -p "$lab"/{tls,nextcloud-app,jellyfin/plugins,media,browser,control,events}
+podman unshare chown 0:33 "$lab/events"
+chmod 0750 "$lab/events"
+mkdir "$lab/jellyfin/plugins/SSO-OIDC-Authentication_2.2.0.0"
+
+fetch() {
+    local url=$1 digest=$2 name=$3
+    curl --fail --silent --show-error --location --retry 2 --output "$lab/$name" "$url"
+    printf '%s  %s\n' "$digest" "$lab/$name" | sha256sum --check --status
+}
+request() {
+    curl --fail-with-body --silent --show-error --max-time 12 --cacert "$lab/tls/cert.pem" \
+        --resolve "$files_host:127.0.0.1" --resolve "$media_host:127.0.0.1" "$@"
+}
+occ() {
+    podman exec --user www-data "$nextcloud" php /var/www/html/occ "$@"
+}
+wait_for() {
+    local deadline=$((SECONDS + 160))
+    until "$@" >/dev/null 2>&1; do
+        if (( SECONDS >= deadline )); then
+            return 1
+        fi
+        sleep 1
+    done
+}
+post() {
+    request --output /dev/null --header 'Content-Type: application/json' --json @- "$1"
+}
+
+stage=downloads
+fetch https://github.com/H2CK/oidc/releases/download/2.6.5/oidc-2.6.5.tar.gz \
+    e5a4e1804d6d824623677e222a93a5820e2ed38644ab93f0f3778217480ed2b4 oidc.tar.gz
+tar -xzf "$lab/oidc.tar.gz" -C "$lab/nextcloud-app"
+fetch https://github.com/aussierk/jellyfin-plugin-oidc/releases/download/v2.2.0.0/oidc-rbac.zip \
+    30507698ad9f91119734768ee3b8792f7580793e375cc65a87677121f0ab6f35 oidc.zip
+unzip -q "$lab/oidc.zip" -d "$lab/jellyfin/plugins/SSO-OIDC-Authentication_2.2.0.0"
+chmod -R a+rX "$lab/nextcloud-app"
+
+stage=nextcloud-assets
+mkdir "$lab/app-build"
+cp -R nextcloud/{package.json,package-lock.json,src,mdmedia} "$lab/app-build/"
+podman run --rm -v "$lab/app-build:/build:z" -w /build "$NODE_IMAGE" \
+    sh -ec 'npm ci --ignore-scripts --no-audit --no-fund --loglevel error && npm run build'
+mv "$lab/app-build/mdmedia" "$lab/nextcloud-app/mdmedia"
+chmod -R a+rX "$lab/nextcloud-app/mdmedia"
+
+stage=browser-dependencies
+podman run --rm -e "PLAYWRIGHT_VERSION=$PLAYWRIGHT_VERSION" \
+    -v "$lab/browser:/lab/browser:z" -w /lab/browser "$PLAYWRIGHT_IMAGE" \
+    bash -ec 'npm install --no-save --ignore-scripts --no-update-notifier --loglevel error "playwright@$PLAYWRIGHT_VERSION" >/dev/null'
+
+stage=certificates
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=MDService-Integration \
+    -addext 'subjectAltName=DNS:files.mdservice.test,DNS:media.mdservice.test' \
+    -keyout "$lab/tls/key.pem" -out "$lab/tls/cert.pem" >/dev/null 2>&1
+cat /etc/ssl/certs/ca-certificates.crt "$lab/tls/cert.pem" > "$lab/tls/roots.pem"
+chmod a+r "$lab/tls"/{cert,roots}.pem
+db_password=$(openssl rand -hex 24)
+nc_password=$(openssl rand -hex 24)
+jf_password=$(openssl rand -hex 24)
+nc_admin="operator-$(openssl rand -hex 6)"
+jf_admin="operator-$(openssl rand -hex 6)"
+username="member-$(openssl rand -hex 6)"
+password=$(openssl rand -hex 24)
+roommate="member-$(openssl rand -hex 6)"
+outsider="member-$(openssl rand -hex 6)"
+client_id=$(openssl rand -hex 24)
+client_secret=$(openssl rand -hex 24)
+
+stage=containers
+podman network create --internal "$pod" >/dev/null
+podman pod create --name "$pod" --network "$pod" --publish "127.0.0.1:$port:$port" \
+    --add-host files.mdservice.test:127.0.0.1 --add-host media.mdservice.test:127.0.0.1 >/dev/null
+podman run -d --pod "$pod" --name "$gateway" -e "LAB_PORT=$port" \
+    -v "$PWD:/src:ro,z" -v "$lab/tls:/lab/tls:ro,z" -v "$lab/control:/lab/control:z" \
+    -v "$lab/events:/lab/events:z" -w /src \
+    "$GO_IMAGE" bash -ec 'go build -o /tmp/bin/ ./cmd/...
+        /tmp/bin/mdmanager -socket /lab/control/control.sock -state /lab/control/journal.json \
+            -events /lab/events/events.sock -event-group 33 serve &
+        exec /tmp/bin/mdgateway -listen "0.0.0.0:$LAB_PORT" -disposable-pod \
+            -files-host "files.mdservice.test:$LAB_PORT" -media-host "media.mdservice.test:$LAB_PORT" \
+            -cert /lab/tls/cert.pem -key /lab/tls/key.pem -household lab-household -control /lab/control/control.sock' >/dev/null
+printf 'POSTGRES_USER=mdservice\nPOSTGRES_DB=mdservice\nPOSTGRES_PASSWORD=%s\n' "$db_password" > "$lab/db.env"
+podman run -d --pod "$pod" --name "$database" --env-file "$lab/db.env" \
+    -v "$pod-db:/var/lib/postgresql/data" "$POSTGRES_IMAGE" >/dev/null
+podman run -d --pod "$pod" --name "$pod-redis" -v "$pod-redis:/data" "$REDIS_IMAGE" >/dev/null
+wait_for podman exec "$database" pg_isready -h 127.0.0.1 -U mdservice
+cp "$lab/db.env" "$lab/nc.env"
+printf '%s\n' "NEXTCLOUD_ADMIN_USER=$nc_admin" "NEXTCLOUD_ADMIN_PASSWORD=$nc_password" \
+    'POSTGRES_HOST=127.0.0.1' 'REDIS_HOST=127.0.0.1' "NEXTCLOUD_TRUSTED_DOMAINS=$files_host" \
+    "OVERWRITEHOST=$files_host" 'OVERWRITEPROTOCOL=https' "OVERWRITECLIURL=$files" \
+    'TRUSTED_PROXIES=127.0.0.1' 'SSL_CERT_FILE=/lab/tls/roots.pem' >> "$lab/nc.env"
+podman run -d --pod "$pod" --name "$nextcloud" --env-file "$lab/nc.env" \
+    -v "$pod-web:/var/www/html" \
+    -v "$lab/nextcloud-app/oidc:/var/www/html/custom_apps/oidc:ro,z" \
+    -v "$lab/nextcloud-app/mdmedia:/var/www/html/custom_apps/mdmedia:ro,z" \
+    -v "$lab/tls/roots.pem:/etc/ssl/certs/ca-certificates.crt:ro,z" \
+    -v "$lab/events:/lab/events:ro,z" \
+    -v "$lab/tls:/lab/tls:ro,z" "$NEXTCLOUD_IMAGE" >/dev/null
+podman run -d --pod "$pod" --name "$jellyfin" -e SSL_CERT_FILE=/lab/tls/roots.pem \
+    -v "$lab/tls:/lab/tls:ro,z" -v "$lab/jellyfin:/config:Z" \
+    -v "$pod-cache:/cache" -v "$lab/media:/media:ro,z" "$JELLYFIN_IMAGE" >/dev/null
+
+stage=media-fixture
+clip="Clip-$(openssl rand -hex 5)"
+podman run --rm --network none --entrypoint /usr/lib/jellyfin-ffmpeg/ffmpeg \
+    -v "$lab/media:/media:z" "$JELLYFIN_IMAGE" -hide_banner -loglevel error \
+    -f lavfi -i testsrc2=size=640x360:rate=24 -t 14 -c:v libx264 -pix_fmt yuv420p \
+    -preset ultrafast -movflags +faststart "/media/$clip.mp4"
+# Preserve a valid playable MP4 with a sparse tail large enough to apply TCP
+# backpressure during the static-stream revocation check.
+truncate -s 32M "$lab/media/$clip.mp4"
+
+stage=control-service
+manager() { podman exec "$gateway" /tmp/bin/mdmanager -socket /lab/control/control.sock "$@"; }
+wait_for manager create lab-household
+manager publish lab-household 1 >/dev/null
+
+stage=nextcloud
+installed() { request "$files/status.php" | jq -e '.installed and .versionstring == "35.0.4"'; }
+wait_for installed
+occ app:enable oidc >/dev/null
+occ app:enable mdmedia >/dev/null
+operations/files-policy "$nextcloud"
+occ config:app:set mdmedia household_origins --value "$(jq -nc --arg origin "$media" '{"lab-household":$origin}')" >/dev/null
+occ config:system:set allow_local_remote_servers --type=boolean --value=true >/dev/null
+occ config:system:set default_certificates_bundle_path --value=/lab/tls/roots.pem >/dev/null
+occ config:system:set mdmedia.event_socket --value=/lab/events/events.sock >/dev/null
+podman exec --user www-data --env "OC_PASS=$password" "$nextcloud" php /var/www/html/occ \
+    user:add --password-from-env --group=lab-household "$username" >/dev/null
+podman exec --user www-data --env "OC_PASS=$(openssl rand -hex 24)" "$nextcloud" php /var/www/html/occ \
+    user:add --password-from-env --group=lab-household "$roommate" >/dev/null
+podman exec --user www-data --env "OC_PASS=$(openssl rand -hex 24)" "$nextcloud" php /var/www/html/occ \
+    user:add --password-from-env --group=other-household "$outsider" >/dev/null
+occ oidc:create 'MoranData Media' "$media/sso/OIDC/Callback/morandata" \
+    --client_id "$client_id" --client_secret "$client_secret" --token_type jwt \
+    --allowed_scopes 'openid profile email groups' \
+    --backchannel_logout_uri "$media/sso/OIDC/BackchannelLogout/morandata" \
+    --backchannel_logout_session_required >/dev/null
+discovery=$(request "$files/.well-known/openid-configuration")
+issuer=$(jq -er --arg origin "$files" '.issuer | select(startswith($origin))' <<< "$discovery")
+printf 'Nextcloud 35.0.4 and OIDC discovery passed.\n'
+
+stage=nextcloud-isolation
+request --user "$username:$password" --upload-file "$lab/media/$clip.mp4" \
+    --output /dev/null "$files/remote.php/dav/files/$username/$clip.mp4"
+file_id=$(request -u "$username:$password" -X PROPFIND -H 'Depth: 0' -H 'Content-Type: application/xml' \
+    --data '<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:fileid/></d:prop></d:propfind>' \
+    "$files/remote.php/dav/files/$username/$clip.mp4" | python3 -c \
+    'import sys, xml.etree.ElementTree as ET; print(int(ET.parse(sys.stdin).findtext(".//{http://owncloud.org/ns}fileid")))')
+sharing="$files/ocs/v2.php/apps/files_sharing/api/v1"
+sharees() {
+    request -u "$username:$password" -H 'OCS-APIRequest: true' --get \
+        --data-urlencode "search=$1" --data-urlencode itemType=file --data-urlencode format=json "$sharing/sharees"
+}
+create_share() {
+    request -u "$username:$password" -H 'OCS-APIRequest: true' \
+        --data-urlencode "path=/$clip.mp4" --data-urlencode "shareType=$1" --data-urlencode "shareWith=$2" \
+        "$sharing/shares?format=json"
+}
+sharees "$roommate" | jq -e --arg user "$roommate" '[.. | strings | select(. == $user)] | length > 0' >/dev/null
+sharees "$outsider" | jq -e --arg user "$outsider" '[.. | strings | select(. == $user)] | length == 0' >/dev/null
+share_id=$(create_share 0 "$roommate" | jq -er 'select(.ocs.meta.statuscode == 200) | .ocs.data.id')
+for rejected in "0 $outsider" '3 unused'; do
+    read -r share_type recipient <<< "$rejected"
+    reply=$(create_share "$share_type" "$recipient" 2>/dev/null || true)
+    jq -e '.ocs.meta.status == "failure"' <<< "$reply" >/dev/null
+done
+printf 'Nextcloud permitted explicit household sharing and blocked cross-household discovery, sharing and public links.\n'
+
+stage=jellyfin-startup
+wait_for request "$media/Startup/FirstUser"
+jq -n '{UICulture:"en-US",MetadataCountryCode:"US",PreferredMetadataLanguage:"en"}' | post "$media/Startup/Configuration"
+jq -n --arg user "$jf_admin" --arg password "$jf_password" '{Name:$user,Password:$password}' | post "$media/Startup/User"
+jq -n '{EnableRemoteAccess:true,EnableAutomaticPortMapping:false}' | post "$media/Startup/RemoteAccess"
+request --request POST --output /dev/null "$media/Startup/Complete"
+stage=jellyfin-admin-login
+jf_auth='MediaBrowser Client="MDService Integration", Device="Operator", DeviceId="operator", Version="1"'
+admin_token=$(jq -n --arg user "$jf_admin" --arg password "$jf_password" '{Username:$user,Pw:$password}' |
+    request -H "Authorization: $jf_auth" --json @- "$media/Users/AuthenticateByName" | jq -er '.AccessToken')
+admin_request() { request -H "Authorization: $jf_auth, Token=\"$admin_token\"" "$@"; }
+stage=jellyfin-library
+scan_idle() {
+    admin_request "$media/ScheduledTasks" | jq -e '.[] | select(.Key == "RefreshLibrary") | .State == "Idle"'
+}
+wait_for scan_idle
+jq -n '{LibraryOptions:{EnableInternetProviders:false,SaveLocalMetadata:false,SaveSubtitlesWithMedia:false}}' |
+    admin_request --json @- --output /dev/null \
+        "$media/Library/VirtualFolders?name=Movies&collectionType=movies&paths=%2Fmedia&refreshLibrary=true"
+indexed() { admin_request "$media/Items?Recursive=true&IncludeItemTypes=Movie" | jq -e '.TotalRecordCount == 1'; }
+wait_for scan_idle
+if ! indexed >/dev/null; then
+    admin_request --request POST --output /dev/null "$media/Library/Refresh"
+fi
+wait_for indexed
+jellyfin_id=$(admin_request "$media/Items?Recursive=true&IncludeItemTypes=Movie" |
+    jq -er --arg name "$clip" '.Items[] | select(.Name == $name) | .Id | select(test("^[a-f0-9]{32}$"))')
+occ user:setting "$username" mdmedia "lookup_$file_id" "$jellyfin_id" >/dev/null
+stage=jellyfin-plugin-config
+jq -n --arg id "$client_id" --arg secret "$client_secret" --arg issuer "$issuer" --arg base "$media" \
+    '{ServerBaseUrl:$base,AllowedGroups:["lab-household"],RoleMappings:[{RoleName:"lab-household",LibraryNames:["Movies"],EnableAllLibraries:false}],
+      Providers:[{ProviderId:"morandata",DisplayName:"MoranData",Authority:$issuer,ClientId:$id,
+      ClientSecret:$secret,Scopes:"openid profile email groups",AllowLoopbackAuthority:true,SyncProfileImage:false}]}' |
+    admin_request --json @- -o /dev/null \
+        "$media/Plugins/e1c020c5-3972-4b7b-9538-ee4934cc902c/Configuration"
+request "$media/System/Info/Public" | jq -e '.Version == "12.4.0" or .Version == "12.4"' >/dev/null
+request "$media/sso/OIDC/Providers" | jq -e '.. | strings | select(. == "morandata")' >/dev/null
+podman exec "$jellyfin" awk '$2 == "00000000" { exit 1 }' /proc/net/route
+printf 'Jellyfin 12.4 loaded OIDC plugin 2.2.0.0 on a network without a default route.\n'
+
+stage=browser
+cp integration/browser.cjs "$lab/browser/"
+chmod 755 "$lab/browser"
+chmod 644 "$lab/browser/browser.cjs"
+printf 'FILES_ORIGIN=%s\nMEDIA_ORIGIN=%s\nMDS_USERNAME=%s\nMDS_PASSWORD=%s\nPLAYWRIGHT_VERSION=%s\nMDS_CLIP=%s\nMDS_SHARE=%s\n' \
+    "$files" "$media" "$username" "$password" "$PLAYWRIGHT_VERSION" "$clip" "$share_id" > "$lab/browser.env"
+podman run --rm --pod "$pod" --name "$browser" --env-file "$lab/browser.env" \
+    -v "$lab/browser:/lab/browser:z" \
+    -w /lab/browser "$PLAYWRIGHT_IMAGE" \
+    node browser.cjs ||
+    browser_status=$?
+if [[ ${MDS_CAPTURE:-0} == 1 ]]; then
+    mkdir -p .artifacts
+    for image in desktop mobile; do
+        if [[ -f "$lab/browser/$image.png" ]]; then
+            cp "$lab/browser/$image.png" ".artifacts/$pod-$image.png"
+        fi
+    done
+fi
+exit "${browser_status:-0}"

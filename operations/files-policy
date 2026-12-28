@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+container=${1:-}
+case "$container" in
+    mdservice-nextcloud) lab=false ;;
+    mdservice-lab-*-nextcloud) lab=true ;;
+    *) printf '%s\n' 'Provide an MDService Nextcloud container name.' >&2; exit 1 ;;
+esac
+occ() { podman exec --user www-data "$container" php /var/www/html/occ "$@"; }
+set_core() { occ config:app:set core "$1" --value "$2" >/dev/null; }
+
+set_core shareapi_allow_links no
+set_core shareapi_allow_public_upload no
+set_core shareapi_allow_resharing no
+set_core shareapi_only_share_with_group_members yes
+set_core shareapi_only_share_with_group_members_exclude_group_list '[]'
+set_core shareapi_allow_share_dialog_user_enumeration yes
+set_core shareapi_restrict_user_enumeration_to_group yes
+occ config:system:set profile.enabled --type boolean --value false >/dev/null
+occ config:system:set defaultapp --value files >/dev/null
+occ config:app:set dav system_addressbook_exposed --type boolean --value false >/dev/null
+for key in outgoing_server2server_share_enabled incoming_server2server_share_enabled outgoing_server2server_group_share_enabled incoming_server2server_group_share_enabled lookupServerEnabled lookupServerUploadEnabled; do
+    occ config:app:set files_sharing "$key" --value no >/dev/null
+done
+for app in circles contactsinteraction federation sharebymail related_resources firstrunwizard; do
+    if occ app:list --output=json | jq -e --arg app "$app" '.enabled | has($app)' >/dev/null; then
+        occ app:disable "$app" >/dev/null
+    fi
+done
+if ! "$lab"; then
+    occ app:enable twofactor_totp >/dev/null
+    occ twofactorauth:enforce --on >/dev/null
+fi

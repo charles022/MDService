@@ -1,0 +1,44 @@
+.mdmedia {
+	box-sizing: border-box;
+	display: grid;
+	grid-template-rows: auto minmax(0, 1fr);
+	height: 100%;
+	width: 100%;
+	min-width: 0;
+	background: var(--color-main-background);
+	color: var(--color-main-text);
+}
+
+.mdmedia-header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px 24px;
+	padding: 12px clamp(12px, 3vw, 32px);
+	border-bottom: 1px solid var(--color-border);
+}
+
+.mdmedia h1 {
+	font-size: 1.3rem;
+	line-height: 1.3;
+	margin: 0;
+}
+
+.mdmedia nav {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+
+.mdmedia iframe {
+	width: 100%;
+	height: 100%;
+	border: 0;
+	color-scheme: dark;
+	background: #18202a;
+}
+
+.mdmedia-message {
+	padding: 16px clamp(12px, 3vw, 32px);
+}

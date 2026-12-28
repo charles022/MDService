@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source integration/images.env
+
+ctk=${MDS_GPU_CTK:-"$HOME/.local/share/model-workflow/nvidia/1.20.1/usr/bin/nvidia-ctk"}
+[[ -x "$ctk" && -x "${ctk%/*}/nvidia-cdi-hook" ]] || {
+    printf '%s\n' 'Install the maintained NVIDIA CDI toolkit from fedora_init first.' >&2
+    exit 1
+}
+scratch=$(mktemp -d)
+cleanup() {
+    if [[ -f "$scratch/nvidia.yaml" ]]; then unlink "$scratch/nvidia.yaml"; fi
+    rmdir "$scratch"
+}
+trap cleanup EXIT
+"$ctk" --quiet cdi generate --nvidia-cdi-hook-path "${ctk%/*}/nvidia-cdi-hook" --output "$scratch/nvidia.yaml"
+
+options=()
+if [[ -n ${MDS_GPU_LABEL:-} ]]; then
+    options+=(--security-opt "label=$MDS_GPU_LABEL")
+fi
+podman --cdi-spec-dir "$scratch" run --rm --network none --device nvidia.com/gpu=all \
+    "${options[@]}" --entrypoint sh "$JELLYFIN_IMAGE" -ec '
+        ffmpeg=/usr/lib/jellyfin-ffmpeg/ffmpeg
+        nvidia-smi --query-gpu=name --format=csv,noheader
+        "$ffmpeg" -hide_banner -loglevel error -f lavfi -i testsrc2=size=3840x2160:rate=24 \
+            -t 3 -c:v hevc_nvenc /tmp/input.mkv
+        "$ffmpeg" -hide_banner -loglevel error -hwaccel cuda -hwaccel_output_format cuda \
+            -i /tmp/input.mkv -c:v h264_nvenc -f null -
+    '
+printf 'Jellyfin FFmpeg encoded 4K HEVC MKV and transcoded it with NVIDIA hardware.\n'

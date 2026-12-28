@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<info>
+	<id>mdmedia</id>
+	<name>Media</name>
+	<summary>Private household media for MoranData Files</summary>
+	<description>Connects the MoranData Files account to its household media library.</description>
+	<version>0.1.0</version>
+	<licence>agpl</licence>
+	<author>MoranData</author>
+	<namespace>MDMedia</namespace>
+	<category>multimedia</category>
+	<dependencies>
+		<nextcloud min-version="35" max-version="35"/>
+	</dependencies>
+	<navigations>
+		<navigation>
+			<name>Media</name>
+			<route>mdmedia.media.index</route>
+			<icon>app.svg</icon>
+		</navigation>
+	</navigations>
+</info>

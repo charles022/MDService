@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+usage() { fail 'Usage: backup REPOSITORY PASSWORD_FILE init|save|check|restore [QUIESCED_SOURCE or SNAPSHOT NEW_DESTINATION]'; }
+(( $# >= 3 )) || usage
+repo=$(realpath -e -- "$1")
+password=$(realpath -e -- "$2")
+action=$3
+shift 3
+[[ -d "$repo" && -O "$repo" && $(stat -c %a -- "$repo") == 700 ]] ||
+    fail 'The backup repository must be an owner-only directory.'
+[[ -s "$password" && -f "$password" && -O "$password" && $(stat -c %a -- "$password") == 600 ]] ||
+    fail 'The Restic password file must be a nonempty owner-only file.'
+[[ "$password" != "$repo/"* ]] || fail 'Store the backup credential outside its repository.'
+
+restic() {
+    command "${MDS_RESTIC_BIN:-restic}" --no-cache --repo "$repo" --password-file "$password" "$@"
+}
+case "$action" in
+    init)
+        (( $# == 0 )) || usage
+        restic init
+        ;;
+    save)
+        (( $# == 1 )) || usage
+        source=$(realpath -e -- "$1")
+        [[ -d "$source" && "$source" != / && "$source" != "$repo" &&
+            "$repo" != "$source/"* && "$source" != "$repo/"* && "$password" != "$source/"* ]] ||
+            fail 'Use a consistent backup source separate from the repository and credential.'
+        restic backup --one-file-system -- "$source"
+        ;;
+    check)
+        (( $# == 0 )) || usage
+        restic check --read-data
+        ;;
+    restore)
+        (( $# == 2 )) || usage
+        [[ "$1" == latest || "$1" =~ ^[0-9a-f]{8,64}$ ]] || fail 'Invalid snapshot ID.'
+        destination=$(realpath -m -- "$2")
+        [[ "$destination" != / && "$destination" != "$repo" && "$destination" != "$repo/"* ]] ||
+            fail 'Use a new destination outside the repository.'
+        mkdir -- "$destination"
+        restic restore "$1" --target "$destination" --verify
+        ;;
+    *) usage ;;
+esac

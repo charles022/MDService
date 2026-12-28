@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+podman info --format 'Rootless Podman {{.Host.Security.Rootless}}, SELinux {{.Host.Security.SELinuxEnabled}}'
+printf 'Host SELinux %s\n' "$(getenforce)"
+printf 'User systemd %s\n' "$(loginctl show-user "$USER" --property=Linger --value)"
+printf '\n'
+df -h --output=source,fstype,avail,target /data
+if [[ -d /data/MDService/live ]]; then
+    printf 'MDService live filesystem %s\n' "$(findmnt -n -o FSTYPE --target /data/MDService/live)"
+fi
+if [[ -n $(ss -ltnH 'sport = :8443') ]]; then
+    printf 'TCP 8443 has a local listener.\n'
+else
+    printf 'TCP 8443 is free.\n'
+fi
+nvidia-smi --query-gpu=name,driver_version --format=csv,noheader

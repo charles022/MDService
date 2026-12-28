@@ -1,0 +1,32 @@
+SHELL := /bin/bash
+include integration/images.env
+
+.PHONY: build test integration
+
+build:
+	mkdir -p bin
+	podman run --rm --network none --userns=keep-id \
+		-e GOCACHE=/tmp/go-cache -e XDG_CONFIG_HOME=/tmp/go-config \
+		-v "$(CURDIR):/src:ro,z" -v "$(CURDIR)/bin:/out:z" -w /src "$(GO_IMAGE)" \
+		go build -trimpath -o /out/ ./cmd/...
+
+test:
+	podman run --rm --network none --userns=keep-id \
+		-e GOCACHE=/tmp/go-cache -e XDG_CONFIG_HOME=/tmp/go-config \
+		-v "$(CURDIR):/src:ro,z" -w /src "$(GO_IMAGE)" go test -race ./...
+
+integration:
+	./integration/run
+
+.PHONY: verify-backup verify-gpu
+
+verify-backup:
+	./integration/backup
+
+verify-gpu:
+	./integration/gpu
+
+.PHONY: doctor
+
+doctor:
+	./operations/doctor

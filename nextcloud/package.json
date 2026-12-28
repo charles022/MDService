@@ -1,0 +1,15 @@
+{
+  "name": "mdservice-nextcloud-media",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit --skipLibCheck --strict --moduleResolution bundler --module esnext --target es2022 src/files-action.ts && esbuild src/files-action.ts --bundle --format=iife --minify --outfile=mdmedia/js/files-action.js"
+  },
+  "dependencies": {
+    "@nextcloud/files": "4.1.1",
+    "@nextcloud/router": "3.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.2",
+    "typescript": "5.9.3"
+  }
+}
