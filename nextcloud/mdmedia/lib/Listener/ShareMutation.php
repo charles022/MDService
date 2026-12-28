@@ -38,7 +38,7 @@ final class ShareMutation extends Middleware {
 			return;
 		}
 		if (in_array($user->getUID(), [$share->getShareOwner(), $share->getSharedWith(), $share->getSharedBy()], true)) {
-			$this->events->share($share);
+			$this->events->share($share, $methodName === 'deleteShare');
 		}
 	}
 }

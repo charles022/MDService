@@ -42,7 +42,7 @@ final class SharePermissionListener implements IEventListener {
 				$this->events->source($event->getUser()->getUID());
 			}
 		} elseif (method_exists($event, 'getShare')) {
-			$this->events->share($event->getShare());
+			$this->events->share($event->getShare(), $event instanceof \OCP\Share\Events\BeforeShareDeletedEvent);
 		}
 	}
 }

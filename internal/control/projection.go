@@ -11,6 +11,7 @@ import (
 )
 
 type MediaFile struct {
+	Share string
 	// Source is the locally verified path relative to the live subvolume.
 	ID       int64
 	Source   string

@@ -33,7 +33,7 @@ function readableFiles(Folder $directory): Generator {
 	}
 }
 
-function shareDeadline(SharedMount $mount, string $uid, string $household, string $owner): ?int {
+function shareAccess(SharedMount $mount, string $uid, string $household, string $owner): ?array {
 	foreach ($mount->getGroupedShares() as $share) {
 		if (($share->getPermissions() & \OCP\Constants::PERMISSION_READ) === 0
 			|| $share->getShareOwner() !== $owner || $share->getSharedBy() !== $owner
@@ -44,7 +44,7 @@ function shareDeadline(SharedMount $mount, string $uid, string $household, strin
 			|| ($share->getShareType() === IShare::TYPE_GROUP && $share->getSharedWith() === $household)) {
 			$deadline = $share->getExpirationDate()?->getTimestamp() ?? 0;
 			if (!$deadline || $deadline > time()) {
-				return $deadline;
+				return [$deadline, $share->getFullId()];
 			}
 		}
 	}
@@ -85,9 +85,10 @@ function manifest(string $household, array $members, IConfig $config): array {
 			$id = $node->getId();
 			$name = ltrim($folder->getRelativePath($node->getPath()), '/');
 			$mount = $node->getMountPoint();
+			$shareId = '';
 			$shared = $mount instanceof SharedMount;
 			if ($shared) {
-				$deadline = shareDeadline($mount, $uid, $household, $owner);
+				[$deadline, $shareId] = shareAccess($mount, $uid, $household, $owner) ?? [null, null];
 				if ($deadline === null) {
 					continue;
 				}
@@ -129,7 +130,7 @@ function manifest(string $household, array $members, IConfig $config): array {
 			} elseif (str_starts_with($name, $category . '/')) {
 				$name = substr($name, strlen($category) + 1);
 			}
-			$files[] = ['ID' => $id, 'Source' => 'originals/' . $relative, 'Member' => $uid, 'Category' => $category, 'Name' => $name];
+			$files[] = ['ID' => $id, 'Share' => $shareId, 'Source' => 'originals/' . $relative, 'Member' => $uid, 'Category' => $category, 'Name' => $name];
 		}
 		$policies[$uid] = ['expires' => $expires, 'sources' => array_keys($sources)];
 	}

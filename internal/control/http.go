@@ -38,11 +38,12 @@ func ControlHandler(journal *Journal) http.Handler {
 		var change struct {
 			Revision uint64
 			Members  map[string]Member
+			Direct   grants
 		}
 		if !readControl(w, r, &change) {
 			return
 		}
-		writeControl(w, struct{}{}, journal.Stage(r.PathValue("id"), change.Revision, change.Members))
+		writeControl(w, struct{}{}, journal.stage(r.PathValue("id"), change.Revision, change.Members, change.Direct))
 	})
 	return mux
 }
@@ -56,6 +57,14 @@ func StatusHandler(journal *Journal) http.Handler {
 }
 
 func addStatusRoute(mux *http.ServeMux, journal *Journal) {
+	mux.HandleFunc("GET /households/{id}/members/{uid}/direct/{item}", func(w http.ResponseWriter, r *http.Request) {
+		epoch, err := journal.itemRevision(r.PathValue("id"), r.PathValue("uid"), r.PathValue("item"), true)
+		writeControl(w, epoch, err)
+	})
+	mux.HandleFunc("GET /households/{id}/members/{uid}/items/{item}", func(w http.ResponseWriter, r *http.Request) {
+		epoch, err := journal.itemRevision(r.PathValue("id"), r.PathValue("uid"), r.PathValue("item"), false)
+		writeControl(w, epoch, err)
+	})
 	mux.HandleFunc("GET /households/{id}/members/{uid}", func(w http.ResponseWriter, r *http.Request) {
 		household, err := journal.Status(r.PathValue("id"))
 		writeControl(w, household.Authorized(r.PathValue("uid")), err)
@@ -75,11 +84,12 @@ func addEventRoutes(mux *http.ServeMux, journal *Journal) {
 		var change struct {
 			Members []string
 			Source  string
+			Share   string
 		}
 		if r.ContentLength != 0 && !readControl(w, r, &change) {
 			return
 		}
-		operation, err := journal.Start(r.PathValue("id"), change.Members, change.Source)
+		operation, err := journal.start(r.PathValue("id"), change.Members, change.Source, change.Share)
 		writeControl(w, map[string]string{"operation": operation}, err)
 	})
 	mux.HandleFunc("POST /households/{id}/end", func(w http.ResponseWriter, r *http.Request) {
@@ -92,7 +102,11 @@ func addEventRoutes(mux *http.ServeMux, journal *Journal) {
 }
 
 func readControl(w http.ResponseWriter, r *http.Request, payload any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	limit := int64(1 << 20)
+	if strings.HasSuffix(r.URL.Path, "/stage") {
+		limit = 128 << 20
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(payload); err != nil || decoder.Decode(new(any)) != io.EOF {
 		http.Error(w, "Invalid control request", http.StatusBadRequest)
@@ -103,6 +117,8 @@ func readControl(w http.ResponseWriter, r *http.Request, payload any) bool {
 
 func writeControl(w http.ResponseWriter, payload any, err error) {
 	switch {
+	case errors.Is(err, ErrForbidden):
+		http.Error(w, "Item is not authorized", http.StatusForbidden)
 	case errors.Is(err, ErrMissing):
 		http.Error(w, "Unknown household", http.StatusNotFound)
 	case errors.Is(err, ErrConflict):
@@ -126,11 +142,30 @@ func Client(socket string) *http.Client {
 	}
 }
 
-func CheckRevision(ctx context.Context, client *http.Client, id, member string) (uint64, error) {
+func CheckRevision(ctx context.Context, client *http.Client, id, member string, media ...*http.Request) (uint64, error) {
 	if !validID.MatchString(id) || !validID.MatchString(member) {
 		return 0, errors.New("invalid household")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://manager/households/"+id+"/members/"+member, nil)
+	endpoint := "http://manager/households/" + id + "/members/" + member
+	if len(media) == 1 {
+		if item := DirectItem(media[0]); item != "" {
+			endpoint += "/direct/" + item
+		}
+	}
+	return checkEpoch(ctx, client, endpoint)
+}
+
+// CheckItemRevision requires both a fresh member view and an item in its
+// verified projection. Segmented or dynamic delivery gets no direct exception.
+func CheckItemRevision(ctx context.Context, client *http.Client, id, member, item string) (uint64, error) {
+	if !validID.MatchString(id) || !validID.MatchString(member) || !jellyfinID.MatchString(item) {
+		return 0, ErrForbidden
+	}
+	return checkEpoch(ctx, client, "http://manager/households/"+id+"/members/"+member+"/items/"+item)
+}
+
+func checkEpoch(ctx context.Context, client *http.Client, endpoint string) (uint64, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -139,6 +174,9 @@ func CheckRevision(ctx context.Context, client *http.Client, id, member string) 
 		return 0, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusForbidden {
+		return 0, ErrForbidden
+	}
 	if response.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("control service HTTP %d", response.StatusCode)
 	}

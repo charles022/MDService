@@ -47,21 +47,44 @@ podman exec "$manager" sh -ec '
 ' -- "$username" "$roommate" "$series" "$song" "$folder"
 
 stage=share-revocation
+media_id() {
+    as_member -X PROPFIND -H 'Depth: 0' -H 'Content-Type: application/xml' \
+    --data '<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:fileid/></d:prop></d:propfind>' \
+    "$FILES_ORIGIN/remote.php/dav/files/$username/$1" | python3 -c \
+    'import sys, xml.etree.ElementTree as ET; print(int(ET.parse(sys.stdin).findtext(".//{http://owncloud.org/ns}fileid")))'
+}
+# The status socket returns an epoch, never the name or contents of a file.
+direct_epoch() {
+    podman exec "$prefix-gateway" curl -fsS --unix-socket /status/status.sock \
+        "http://localhost/households/alpha/members/$roommate/direct/$1"
+}
+file_id=$(media_id "$folder/$song.mp4")
+other_id=$(media_id "Movies/$clip.mp4")
+peer_item() {
+    occ user:setting "$roommate" mdmedia index | jq -er --arg id "$1" '.[$id] | select(test("^[a-f0-9]{32}$"))'
+}
+affected=$(peer_item "$file_id")
+unrelated=$(peer_item "$other_id")
+direct_epoch "$affected" >/dev/null
+unchanged=$(direct_epoch "$unrelated")
 epoch=$(status_media alpha | jq -er --arg uid "$username" '.members[$uid].epoch')
 as_member -X DELETE -H 'OCS-APIRequest: true' "$sharing/shares/$folder_share?format=json" --output /dev/null
+if direct_epoch "$affected" >/dev/null 2>&1; then
+    echo "Revoked direct item is still active." >&2
+    exit 1
+fi
+[[ $(direct_epoch "$unrelated") == "$unchanged" ]]
 status_media alpha | jq -e --arg uid "$username" --arg peer "$roommate" --argjson epoch "$epoch" \
     '.dirty[$peer] and (.dirty[$uid]|not) and .members[$uid].epoch == $epoch and (.closed|not)' >/dev/null
 reindex alpha
+[[ $(direct_epoch "$unrelated") == "$unchanged" ]]
 status_media alpha | jq -e --arg uid "$username" --argjson epoch "$epoch" \
     '.revision == .published and .members[$uid].epoch == $epoch' >/dev/null
 podman exec "$manager" test ! -e "/live/projection/alpha/mount/library/$roommate/Personal Videos/Shared/$folder/$song.mp4"
 echo 'Music, TV, folder sharing, share revocation and unrelated member epochs verified.'
 
 stage=on-demand
-file_id=$(as_member -X PROPFIND -H 'Depth: 0' -H 'Content-Type: application/xml' \
-    --data '<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:fileid/></d:prop></d:propfind>' \
-    "$FILES_ORIGIN/remote.php/dav/files/$username/$folder/$song.mp4" | python3 -c \
-    'import sys, xml.etree.ElementTree as ET; print(int(ET.parse(sys.stdin).findtext(".//{http://owncloud.org/ns}fileid")))')
+file_id=$(media_id "$folder/$song.mp4")
 as_member -X POST -H 'OCS-APIRequest: true' "$FILES_ORIGIN/index.php/apps/mdmedia/play/$file_id" --output /dev/null
 reindex alpha
 podman exec "$manager" test -f "/live/projection/alpha/mount/library/$username/Personal Videos/$folder/$song.mp4"

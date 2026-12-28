@@ -153,7 +153,7 @@ func TestFailedImportAndStalePublication(t *testing.T) {
 	if err := journal.Create(id); err != nil {
 		t.Fatal(err)
 	}
-	if err := journal.Stage(id, 1, map[string]Member{uid: {}}); err != nil {
+	if err := journal.stage(id, 1, map[string]Member{uid: {}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	h, _ := journal.Status(id)
@@ -166,7 +166,7 @@ func TestFailedImportAndStalePublication(t *testing.T) {
 	if err := journal.Publish(id, 1); !errors.Is(err, ErrConflict) {
 		t.Fatal("reused interrupted import")
 	}
-	if err := journal.Stage(id, 2, map[string]Member{uid: {}}); err != nil {
+	if err := journal.stage(id, 2, map[string]Member{uid: {}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := journal.Publish(id, 2); err != nil {

@@ -98,9 +98,51 @@ func (b *backend) wait(ctx context.Context) error {
 }
 
 type folder struct {
+	ItemId         string
 	Name           string
 	Locations      []string
 	LibraryOptions struct{ EnableInternetProviders bool }
+}
+
+func roleHash(id, uid string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(id+"/"+uid)))[:24]
+}
+
+// Only roster-matched roots are eligible for browsing and artwork. Re-read the
+// concrete item IDs after the scan because new roots do not have IDs at setup.
+func (b *backend) addRoots(ctx context.Context, id string, members map[string]Member, direct grants) error {
+	var folders []folder
+	if err := b.request(ctx, "GET", "/Library/VirtualFolders", nil, &folders); err != nil {
+		return err
+	}
+	roots := map[string]folder{}
+	seen := map[string]bool{}
+	for _, root := range folders {
+		if !jellyfinID.MatchString(root.ItemId) || seen[root.ItemId] {
+			return errors.New("ambiguous library identifier")
+		}
+		roots[root.Name] = root
+		seen[root.ItemId] = true
+	}
+	for uid := range members {
+		if direct[uid] == nil {
+			direct[uid] = map[string]grant{}
+		}
+		for category := range libraryTypes {
+			name := category + " " + roleHash(id, uid)[:10]
+			root, ok := roots[name]
+			if !ok || root.LibraryOptions.EnableInternetProviders ||
+				!slices.Equal(root.Locations, []string{path.Join("/media/library", uid, category)}) {
+				return errors.New("library identity or privacy policy could not be verified")
+			}
+			direct[uid][root.ItemId] = grant{MetadataOnly: true}
+			delete(roots, name)
+		}
+	}
+	if len(roots) != 0 {
+		return errors.New("unexpected library after scan")
+	}
+	return nil
 }
 
 func (b *backend) configure(ctx context.Context, id string, members map[string]Member) error {
@@ -114,7 +156,7 @@ func (b *backend) configure(ctx context.Context, id string, members map[string]M
 	}
 	roles := []map[string]any{}
 	for uid := range members {
-		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(id+"/"+uid)))[:24]
+		hash := roleHash(id, uid)
 		var names []string
 		for category, collection := range libraryTypes {
 			name := category + " " + hash[:10]
@@ -204,7 +246,7 @@ func (b *backend) index(ctx context.Context, files []MediaFile) (Index, error) {
 	return index, nil
 }
 
-func (b *backend) synchronize(ctx context.Context, id string, view Manifest) (Index, error) {
+func (b *backend) synchronize(ctx context.Context, id string, view Manifest, direct grants) (Index, error) {
 	var auth struct{ AccessToken string }
 	if err := b.request(ctx, "POST", "/Users/AuthenticateByName", map[string]string{"Username": b.Username, "Pw": b.Password}, &auth); err != nil {
 		return nil, err
@@ -232,6 +274,9 @@ func (b *backend) synchronize(ctx context.Context, id string, view Manifest) (In
 		}
 		index, err = b.index(ctx, view.Files)
 		if err == nil {
+			if err := b.addRoots(ctx, id, view.Members, direct); err != nil {
+				return nil, err
+			}
 			return index, nil
 		}
 	}
@@ -295,11 +340,16 @@ func Reconcile(ctx context.Context, socket, live, secrets, id string, revision u
 	if err := buildLibraries(live, id, files, view.Members); err != nil {
 		return nil, err
 	}
-	index, err := server.synchronize(ctx, id, view)
+	direct := make(grants)
+	index, err := server.synchronize(ctx, id, view, direct)
 	if err != nil {
 		return nil, err
 	}
-	payload, err := json.Marshal(map[string]any{"revision": revision, "members": view.Members})
+	err = bindings(view, index, direct)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := json.Marshal(map[string]any{"revision": revision, "members": view.Members, "direct": direct})
 	if err != nil {
 		return nil, err
 	}

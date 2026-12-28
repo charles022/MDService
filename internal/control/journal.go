@@ -69,10 +69,11 @@ type Journal struct {
 	mu        sync.Mutex
 	path      string
 	unhealthy bool
+	streams   map[string]*streams
 }
 
 func NewJournal(path string) *Journal {
-	return &Journal{path: path}
+	return &Journal{path: path, streams: make(map[string]*streams)}
 }
 
 // RequireRecovery closes previously published views after a manager restart.
@@ -84,6 +85,7 @@ func (j *Journal) RequireRecovery() error {
 	if err != nil {
 		return err
 	}
+	clear(j.streams)
 	changed := false
 	for id, household := range households {
 		if !household.Closed || household.Pending != nil {
@@ -123,6 +125,10 @@ func (j *Journal) read() (map[string]Household, error) {
 func (j *Journal) Status(id string) (Household, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	return j.status(id)
+}
+
+func (j *Journal) status(id string) (Household, error) {
 	if j.unhealthy {
 		return Household{}, errors.New("journal lost durability")
 	}
@@ -178,6 +184,13 @@ func (j *Journal) Begin(id string) (string, error) {
 }
 
 func (j *Journal) Start(id string, members []string, source string) (string, error) {
+	return j.start(id, members, source, "")
+}
+
+func (j *Journal) start(id string, members []string, source, share string) (string, error) {
+	if share != "" && (!shareID.MatchString(share) || source != "" || len(members) != 1) {
+		return "", errors.New("invalid share scope")
+	}
 	for _, member := range members {
 		if !validID.MatchString(member) {
 			return "", errors.New("invalid affected member")
@@ -213,8 +226,12 @@ func (j *Journal) Start(id string, members []string, source string) (string, err
 		}
 		if len(members) == 0 || h.Members == nil {
 			h.Closed = true
+			delete(j.streams, id)
 		}
 		for _, member := range members {
+			if stream := j.streams[id]; stream != nil {
+				stream.invalidate(member, share)
+			}
 			h.Dirty[member] = true
 		}
 		h.Outstanding[operation] = true
@@ -243,7 +260,7 @@ func (j *Journal) End(id, operation string) error {
 
 // Stage retains verified metadata until Nextcloud durably imports all item
 // lookups. A failed import or interrupted pipe never reopens media access.
-func (j *Journal) Stage(id string, revision uint64, members map[string]Member) error {
+func (j *Journal) stage(id string, revision uint64, members map[string]Member, direct grants) error {
 	return j.change(id, func(h Household, exists bool) (Household, error) {
 		if !exists {
 			return Household{}, ErrMissing
@@ -251,6 +268,11 @@ func (j *Journal) Stage(id string, revision uint64, members map[string]Member) e
 		if members == nil || revision != h.Revision || revision == h.Published || len(h.Outstanding) != 0 {
 			return Household{}, ErrConflict
 		}
+		if j.streams[id] == nil {
+			j.streams[id] = &streams{}
+		}
+		j.streams[id].staged = direct
+		j.streams[id].revision = revision
 		h.Pending = members
 		return h, nil
 	})
@@ -270,6 +292,9 @@ func (j *Journal) Expire(id string) error {
 					h.Dirty = make(map[string]bool)
 				}
 				h.Dirty[uid] = true
+				if stream := j.streams[id]; stream != nil {
+					stream.invalidate(uid, "")
+				}
 			}
 		}
 		if len(h.Dirty) > 0 || h.Members == nil {
@@ -306,6 +331,9 @@ func (j *Journal) PublishView(id string, revision uint64, members map[string]Mem
 				member.Epoch = revision
 			}
 			members[id] = member
+		}
+		if stream := j.streams[id]; stream != nil {
+			stream.publish(revision)
 		}
 		h.Pending = nil
 		h.Members = members

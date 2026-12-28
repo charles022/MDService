@@ -32,11 +32,16 @@ final class MediaEvents {
 		return $matches ? reset($matches) : null;
 	}
 
-	public function share(IShare $share): void {
+	public function share(IShare $share, bool $existing = false): void {
 		$owner = (string)$share->getShareOwner();
 		$id = $this->household($owner);
 		if ($id !== null) {
-			$this->changing($id, $share->getShareType() === IShare::TYPE_USER ? [$share->getSharedWith()] : []);
+			$individual = $share->getShareType() === IShare::TYPE_USER;
+			$scope = $individual && $existing ? $share->getFullId() : '';
+			if (!preg_match('/^ocinternal:[0-9]+$/D', $scope)) {
+				$scope = '';
+			}
+			$this->changing($id, $individual ? [$share->getSharedWith()] : [], '', $scope);
 		}
 	}
 
@@ -49,13 +54,13 @@ final class MediaEvents {
 
 	// Coalesce repeated events during one request. A crash before the end ACK
 	// leaves the durable barrier closed until the operator verifies quiescence.
-	public function changing(string $household, array $members = [], string $source = ''): void {
+	public function changing(string $household, array $members = [], string $source = '', string $share = ''): void {
 		$socket = $this->config->getSystemValueString('mdmedia.event_socket', '');
-		$key = json_encode([$household, $members, $source], JSON_THROW_ON_ERROR);
+		$key = json_encode([$household, $members, $source, $share], JSON_THROW_ON_ERROR);
 		if ($socket === '' || isset($this->pending[$key])) {
 			return;
 		}
-		$result = $this->send($socket, $household . '/begin', ['members' => $members, 'source' => $source]);
+		$result = $this->send($socket, $household . '/begin', ['members' => $members, 'source' => $source, 'share' => $share]);
 		$operation = $result['operation'] ?? '';
 		if (!is_string($operation) || !preg_match('/^[a-f0-9]{48}$/D', $operation)) {
 			throw new \RuntimeException('Media permission invalidation could not be confirmed.');

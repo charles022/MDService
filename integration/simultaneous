@@ -1,0 +1,13 @@
+# Sourced only in the disposable lab. Exercise two streams on one paired device.
+stage=simultaneous
+[[ $prefix == mdservice-lab-* && $domain == mdservice.test && $lab == "$MDS_LAB_DIR" ]]
+cp integration/{browser,simultaneous}.cjs "$lab/browser/"
+chmod 755 "$lab/browser"
+chmod 644 "$lab/browser/"*.cjs
+printf 'FILES_ORIGIN=%s\nMEDIA_ORIGIN=%s\nMDS_USERNAME=%s\nMDS_PASSWORD=%s\nMDS_SHARE=%s\nMDS_PEER=%s\nMDS_PEER_PASS=%s\n' \
+    "$FILES_ORIGIN" "$media" "$username" "$password" "$share_id" "$roommate" "$roompass" > "$lab/stream.env"
+podman run --rm --network "$prefix-files" --env-file "$lab/stream.env" \
+    -v "$lab/browser:/lab/browser:z" -w /lab/browser "$PLAYWRIGHT_IMAGE" node simultaneous.cjs
+curl -fsS --unix-socket "$state/devices/devices.sock" -X DELETE "http://localhost/devices/$roommate" >/dev/null
+share_id=$(create_share 0 "$roommate" | jq -er 'select(.ocs.meta.statuscode == 200) | .ocs.data.id')
+operations/media alpha "$nextcloud" "$manager"
