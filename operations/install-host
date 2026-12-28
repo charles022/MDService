@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Run through sudo from a reviewed, committed checkout. Never start listeners.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+fail() { echo "$*" >&2; exit 1; }
+[[ $EUID == 0 && -n ${SUDO_USER:-} && $SUDO_USER != root ]] || fail 'Run sudo operations/install-host as the checkout owner.'
+[[ $(getenforce) == Enforcing ]] || fail 'Enforcing SELinux is required.'
+[[ $(findmnt -no FSTYPE --mountpoint /data) == btrfs ]] || fail 'Mount the dedicated Btrfs data SSD at /data.'
+for command in podman checkmodule semodule_package semanage btrfs jq openssl rpm2cpio cpio nvidia-smi; do
+    command -v "$command" >/dev/null || fail "Missing host tool: $command"
+done
+owner_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+gpu_setup="$owner_home/code/fedora_init/module_dir/gpu_setup/model_containers.py"
+owner() { sudo -H -u "$SUDO_USER" -- "$@"; }
+owner test -r "$gpu_setup" || fail 'The maintained fedora_init model_containers.py is required.'
+owner git diff --quiet HEAD -- || fail 'Commit reviewed source changes before installing.'
+revision=$(owner git rev-parse HEAD)
+home=/var/lib/mdservice
+if ! id mdservice >/dev/null 2>&1; then
+    [[ ! -e $home && ! -L $home ]] || fail 'Refusing to adopt an existing service home.'
+    useradd --system --add-subids-for-system --create-home --user-group --shell /usr/sbin/nologin --home-dir "$home" mdservice
+fi
+[[ $(getent passwd mdservice | cut -d: -f6,7) == "$home:/usr/sbin/nologin" &&
+    $(id -u mdservice) != 0 && $(id -Gn mdservice) == mdservice &&
+    $(passwd -S mdservice | cut -d' ' -f2) == L* ]] || fail 'Review the existing mdservice account.'
+for subids in /etc/subuid /etc/subgid; do
+    awk -F: -v uid="$(id -u mdservice)" '
+        $1 == "mdservice" || $1 == uid { start=$2; end=$2+$3; rows++; next }
+        { first[NR]=$2; last[NR]=$2+$3 }
+        END {
+            if (rows != 1 || end-start < 65536 || start < 65536) exit 1
+            for (i in first) if (start < last[i] && first[i] < end) exit 1
+        }' "$subids" ||
+        fail 'Assign non-overlapping subordinate UID and GID ranges to mdservice.'
+done
+if ! matchpathcon -n "$home" | grep -q ':user_home_dir_t:'; then
+    semanage fcontext -a -e /home/mdservice "$home"
+    restorecon -RF "$home"
+fi
+service() { sudo -H -u mdservice -- "$@"; }
+service chmod 700 "$home"
+service mkdir -p "$home"/{secrets/tls,releases}
+data=/data/MDService
+if [[ ! -e $data ]]; then install -d -m 700 -o mdservice -g mdservice "$data"; fi
+[[ ! -L $data && $(stat -c '%U:%a' "$data") == mdservice:700 ]] || fail 'Refusing to adopt an existing data directory.'
+if [[ ! -e $data/live ]]; then service btrfs subvolume create "$data/live" >/dev/null; fi
+[[ ! -L $data/live && $(stat -c %i "$data/live") == 256 ]] || fail 'Expected an MDService live subvolume.'
+service mkdir -p "$data"/{repository,snapshots}
+service chmod 700 "$data"/{live,repository,snapshots}
+
+work=$(mktemp -d)
+trap 'find "$work" -delete' EXIT
+checkmodule -M -m -o "$work/mdservice_gpu.mod" operations/mdservice_gpu.te
+semodule_package -o "$work/mdservice_gpu.pp" -m "$work/mdservice_gpu.mod"
+semodule -i "$work/mdservice_gpu.pp" -i operations/mdservice_restrict.cil
+loginctl enable-linger mdservice
+systemctl start "user@$(id -u mdservice).service"
+
+# Extract and execute release content only under the unprivileged service UID.
+release="$home/releases/$revision"
+if ! service test -e "$release/.release"; then
+    staging=$(service mktemp -d "$home/releases/pending.XXXXXXXX")
+    owner git archive "$revision" | service tar -xf - -C "$staging"
+    owner cat "$gpu_setup" | service tee "$staging/model_containers.py" >/dev/null
+    printf '%s\n' "$revision" | service tee "$staging/.release" >/dev/null
+    service mv -T "$staging" "$release"
+fi
+if ! service test -e "$home/app"; then
+    service ln -s "$release" "$home/app"
+elif [[ $(service readlink "$home/app") != "$release" ]]; then
+    echo "Release staged. Run operations/as-service operations/stack update $revision to activate."
+fi
+echo 'Host prepared. No inbound firewall changes or public listeners enabled.'

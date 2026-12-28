@@ -1,0 +1,39 @@
+# MCS-confined Jellyfin only. CDI supplies the device set and read-only
+# driver bind mounts. Do not enable container_use_devices or relabel /dev.
+module mdservice_gpu 1.0;
+
+require {
+    attribute domain;
+    attribute container_domain;
+    attribute container_net_domain;
+    attribute svirt_sandbox_domain;
+    attribute mcs_constrained_type;
+    attribute sandbox_net_domain;
+    attribute process_user_target;
+    type proc_t;
+    type container_file_t, container_runtime_t;
+    type xserver_misc_device_t, xserver_exec_t, textrel_shlib_t, lib_t;
+    role system_r;
+    class file { append create execute execute_no_trans getattr ioctl link lock map open read rename setattr unlink watch watch_reads write };
+    class dir { add_name create getattr ioctl lock open read remove_name rename reparent rmdir search setattr unlink watch watch_reads write };
+    class lnk_file { create getattr ioctl lock read rename setattr unlink };
+    class sock_file { append create getattr ioctl lock open read rename setattr unlink write };
+    class chr_file { getattr ioctl map open read write };
+    class key { create link read search setattr view write };
+}
+
+type mdservice_gpu_t, domain, container_domain, container_net_domain,
+    svirt_sandbox_domain, mcs_constrained_type, sandbox_net_domain, process_user_target;
+role system_r types mdservice_gpu_t;
+
+allow container_runtime_t mdservice_gpu_t:key { create link read search setattr view write };
+allow mdservice_gpu_t proc_t:file { getattr open read };
+allow mdservice_gpu_t container_file_t:dir { add_name create getattr ioctl lock open read remove_name rename reparent rmdir search setattr unlink watch watch_reads write };
+allow mdservice_gpu_t container_file_t:file { append create execute execute_no_trans getattr ioctl link lock map open read rename setattr unlink watch watch_reads write };
+allow mdservice_gpu_t container_file_t:lnk_file { create getattr ioctl lock read rename setattr unlink };
+allow mdservice_gpu_t container_file_t:sock_file { append create getattr ioctl lock open read rename setattr unlink write };
+
+# /dev/nvidia0, /dev/nvidiactl and /dev/nvidia-uvm on 7910
+allow mdservice_gpu_t xserver_misc_device_t:chr_file { getattr ioctl map open read write };
+allow mdservice_gpu_t xserver_exec_t:file { execute execute_no_trans getattr map open read };
+allow mdservice_gpu_t { lib_t textrel_shlib_t }:file { execute getattr map open read };

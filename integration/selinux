@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Compile and link against a separate, signed Fedora policy store as an ordinary
+# user. Never load the candidate into the host kernel during this drill.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+(( EUID != 0 )) || { echo 'Use the unprivileged test account.' >&2; exit 1; }
+scratch=$(mktemp -d /var/tmp/mdservice-policy-XXXXXXXX)
+trap 'find "$scratch" -depth -delete' EXIT
+checkmodule -M -m -o "$scratch/mdservice_gpu.mod" operations/mdservice_gpu.te
+semodule_package -o "$scratch/mdservice_gpu.pp" -m "$scratch/mdservice_gpu.mod"
+cp operations/mdservice_restrict.cil "$scratch/"
+cd "$scratch"
+dnf --repo=fedora --repo=updates download --destdir=. "$(rpm -q selinux-policy-targeted)" secilc >/dev/null
+rpmkeys --checksig ./*.rpm >/dev/null
+mkdir tree
+(cd tree; rpm2cpio ../selinux-policy-targeted*.rpm | cpio -id --quiet --no-absolute-filenames)
+rpm2cpio secilc*.rpm | cpio -id --quiet --no-absolute-filenames './usr/bin/secilcheck'
+bzcat /usr/share/selinux/packages/container.pp.bz2 > container.pp
+# libsemanage will try to chown its scratch files to root. This is expected to
+# fail in the isolated, unprivileged store. Check actual module installation.
+if ! semodule -N -s targeted -p "$scratch/tree" -S /var/lib/selinux \
+    -i container.pp -i mdservice_gpu.pp -i mdservice_restrict.cil 2>link.log; then
+    tail -10 link.log >&2
+    exit 1
+fi
+for module in mdservice_gpu mdservice_restrict; do
+    [[ -s tree/var/lib/selinux/targeted/active/modules/400/$module/cil ]]
+done
+policy=(tree/etc/selinux/targeted/policy/policy.*)
+checkpolicy -b -M -C -o linked.cil "${policy[0]}" >/dev/null
+grep -q '^(allow mdservice_gpu_t xserver_misc_device_t (chr_file .*ioctl .*map open' linked.cil
+cat > limits.cil <<'EOF'
+(neverallow mdservice_gpu_t proc_kcore_t (file (read open mounton)))
+(neverallow mdservice_gpu_t proc_kmsg_t (file (read open mounton)))
+EOF
+./usr/bin/secilcheck "${policy[0]}" limits.cil
+printf 'SELinux module linked in an isolated Fedora policy store. Kernel memory and kernel log checks passed.\n'

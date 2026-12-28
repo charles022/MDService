@@ -1,0 +1,3 @@
+; Exclude the inherited container mount permission on kernel memory and logs.
+(deny mdservice_gpu_t proc_kcore_t (file (mounton)))
+(deny mdservice_gpu_t proc_kmsg_t (file (mounton)))

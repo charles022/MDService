@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Keep the caller's environment, credentials and Podman storage out of the service.
+set -euo pipefail
+home=/var/lib/mdservice
+uid=$(id -u mdservice)
+exec sudo -u mdservice -- env -i HOME="$home" USER=mdservice LOGNAME=mdservice \
+    PATH=/usr/local/bin:/usr/bin:/usr/sbin XDG_RUNTIME_DIR="/run/user/$uid" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    bash -ec 'umask 077; cd "$HOME/app"; exec "$@"' -- "$@"
