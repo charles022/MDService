@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Generate isolated production test identities before public enrollment opens."""
+import base64
+import fcntl
+import getpass
+import hmac
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import runpy
+import secrets
+import subprocess
+import sys
+import time
+import warnings
+
+os.umask(0o077)
+os.chdir(Path(__file__).resolve().parent.parent)
+cloud = runpy.run_path('operations/cloud')
+write, read = cloud['write'], cloud['read']
+lab = pwd.getpwuid(os.getuid()).pw_name != 'mdservice'
+if lab:
+    nc = os.environ.get('MDS_NC', '')
+    if not re.fullmatch(r'mdservice-lab-(?:accounts-[a-zA-Z0-9]+|[0-9a-f]+)-nextcloud', nc):
+        sys.exit('Run through operations/as-service.')
+    home = Path(os.environ['MDS_LAB_DIR'])
+    release = (home / '.release').read_text().strip()
+else:
+    home = Path('/var/lib/mdservice')
+    if Path.home() != home or (home / 'app').resolve() != Path.cwd():
+        sys.exit('Run through operations/as-service.')
+    nc = 'mdservice-nextcloud'
+    release = Path('.release').read_text().strip()
+    if release != Path('/data/MDService/live/current/.release').read_text().strip():
+        sys.exit('Check the active deployment release.')
+
+if not re.fullmatch('[a-f0-9]{40}', release) or sys.argv[1:] not in (['seed'], ['mail'], ['cleanup']):
+    sys.exit('Usage: operations/acceptance seed | mail | cleanup')
+state = home / 'state'
+private = state / 'acceptance'
+private.mkdir(parents=True, exist_ok=True)
+file = private / (release + '.json')
+clean = file.with_suffix('.clean')
+retired = file.with_suffix('.retired')
+mail = file.with_suffix('.mail')
+php = Path('operations/acceptance.php').read_text().removeprefix('<?php').strip()
+
+
+def execute(*cmd, data=b''):
+    return subprocess.run(cmd, input=data, check=True, capture_output=True).stdout
+
+
+def invoke(action, **values):
+    try:
+        return execute('podman', 'exec', '-i', '--user', 'www-data', nc, 'php', '-r', php,
+                       data=json.dumps(dict(values, action=action, lab=lab)).encode())
+    except subprocess.CalledProcessError:
+        sys.exit(f'Private Nextcloud {action} step failed. Check account prerequisites and service health.')
+
+
+def check_private():
+    if any((state / path).exists() for path in ('public', 'budget/enrollment-open', 'recovery.pending')):
+        sys.exit('Private startup with closed enrollment is required.')
+    if not lab and execute('podman', 'port', 'mdservice-gateway', '443/tcp').strip() != b'127.0.0.1:8443':
+        sys.exit('Expected a loopback-only listener.')
+
+
+def verify_mail():
+    if mail.exists() and read(mail) == release:
+        print('Nextcloud delivery already confirmed for this release.')
+        return
+    if lab:
+        smtp = dict(recipient=secrets.token_hex(8) + '@mdservice.test', host='127.0.0.1', port=2525)
+    else:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            sys.exit('Use a private local terminal for delivery confirmation.')
+        smtp = json.loads(read(home / 'secrets/smtp.json'))
+    code = secrets.token_hex(5)
+    invoke('mail', recipient=smtp['recipient'], host=smtp['host'], port=smtp['port'], code=code)
+    if lab:
+        received = (home / 'io/receipt').read_text()
+    else:
+        warnings.simplefilter('error', getpass.GetPassWarning)
+        received = getpass.getpass('Nextcloud test code from the commissioned mailbox (hidden) ')
+    if not secrets.compare_digest(received.strip(), code):
+        sys.exit('Delivery unconfirmed. Repeat the mail check.')
+    write(mail, (release + '\n').encode())
+    print('Nextcloud delivery confirmed for this release.')
+
+
+def identity():
+    return dict(uid='member-' + secrets.token_hex(12), password=secrets.token_hex(24),
+                marker=secrets.token_hex(32), api_password=secrets.token_hex(32))
+
+
+def otp(secret):
+    step = int(time.time() // 30).to_bytes(8, 'big')
+    digest = hmac.digest(base64.b32decode(secret), step, 'sha1')
+    offset = digest[-1] & 15
+    value = int.from_bytes(digest[offset:offset + 4], 'big') & 0x7fffffff
+    return f'{value % 1000000:06d}'
+
+
+def manage(cleanup):
+    if not file.exists() and not cleanup:
+        names = ['check-' + secrets.token_hex(10) for _ in range(2)]
+        if lab and os.environ.get('MDS_LAB_HOUSES'):
+            names = os.environ['MDS_LAB_HOUSES'].split(',')
+            if len(names) != 2 or names[0] == names[1] or not all(re.fullmatch(r'check-[a-f0-9]{20}', n) for n in names):
+                sys.exit('Expected two generated lab household names.')
+        households = [dict(id=name, members=[identity() for _ in range(n)]) for name, n in zip(names, (2, 1))]
+        clean.unlink(missing_ok=True)
+        write(file, json.dumps(dict(release=release, households=households)).encode())
+    record = json.loads(read(file)) if file.exists() else dict(release=release, households=[])
+    if record['release'] != release:
+        sys.exit('Test identity release mismatch.')
+    if cleanup:
+        # Keep only ownership proofs. A restored snapshot can contain a
+        # previously removed account even when its local secrets are gone.
+        previous = json.loads(read(retired)) if retired.exists() else {}
+        for household in record['households']:
+            if household.get('provisioned'):
+                previous[household['id']] = [dict(uid=m['uid'], marker=m['marker']) for m in household['members']]
+        if not previous and not file.exists():
+            sys.exit('No test identities for this release.')
+        write(retired, json.dumps(previous).encode())
+        record['households'] = [dict(id=k, members=v, provisioned=True) for k, v in previous.items()]
+    for household in record['households']:
+        name = household['id']
+        if not cleanup and not household.get('provisioned'):
+            limits = [str(1 << 30), '2', '2']
+            if lab:
+                execute('operations/accounts', 'create', name, f'https://{name}.media.mdservice.test', *limits)
+            else:
+                execute('operations/stack', 'household', name, *limits)
+            household['provisioned'] = True
+            write(file, json.dumps(record).encode())
+        for member in household['members']:
+            params = dict(id=name, uid=member['uid'], marker=member['marker'],
+                          allowed=[item['uid'] for item in household['members']])
+            if cleanup:
+                if household.get('provisioned'):
+                    invoke('cleanup', **params)
+                continue
+            if 'codes' in member:
+                continue
+            check_private()
+            member['secret'] = json.loads(invoke('prepare', **params, password=member['password']))
+            member['codes'] = json.loads(invoke('activate', **params, password=member['password'],
+                                               otp=otp(member['secret']), api_password=member['api_password']))
+            write(file, json.dumps(record).encode())
+    if cleanup:
+        invoke('verify-clean')
+        file.unlink(missing_ok=True)
+        write(clean, (release + '\n').encode())
+        print('Revoked test identities, removed memberships and erased local test credentials.')
+    else:
+        print('Three test identities prepared. Enrollment remains closed.')
+
+
+try:
+    with (private / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if sys.argv[1] != 'cleanup':
+            check_private()
+        if sys.argv[1] == 'mail':
+            verify_mail()
+        else:
+            manage(sys.argv[1] == 'cleanup')
+except (OSError, ValueError, KeyError, subprocess.CalledProcessError, EOFError):
+    sys.exit('Acceptance operation failed. Check the private stack, account services and enrollment gates.')

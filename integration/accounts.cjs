@@ -176,7 +176,9 @@ async function main() {
 	}
 }
 
-main().catch(error => {
+module.exports = { totp }
+
+if (require.main === module) main().catch(error => {
 	if (Number.isInteger(error.actual)) console.error('Observed value', error.actual)
 	console.error('Accounts check failed during ' + step + ' (' + error.name + ').')
 	process.exitCode = 1

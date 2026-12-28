@@ -76,6 +76,26 @@ for setting in mail_from_address=testing mail_domain=mdservice.test mail_smtpmod
     mdmedia.device_socket=/devices/devices.sock mdmedia.storage_reserve=/io/reserve mdmedia.enrollment_gate=/io/enrollment-open; do
     occ config:system:set "${setting%%=*}" --value="${setting#*=}" >/dev/null
 done
+stage=private-acceptance
+export MDS_LAB_DIR=$lab
+release=$(git rev-parse HEAD)
+printf '%s\n' "$release" > "$lab/.release"
+operations/acceptance mail
+operations/acceptance mail
+operations/acceptance seed
+operations/acceptance seed
+state=$lab/state/acceptance/$release
+[[ $(stat -c %a "$state.json") == 600 && $(cat "$state.mail") == "$release" ]]
+jq -e '[.households[].members[]] | length == 3 and all(.[]; (.codes | length) == 10)' "$state.json" >/dev/null
+check_fixture() {
+    jq -r '.households[0].members[0] | "user = \"\(.uid):\(.api_password)\""' "$state.json" |
+        podman exec -i "$nc" curl -ksS --config - -o /dev/null -w '%{http_code}' -H 'OCS-APIRequest: true' \
+            'https://127.0.0.1:18443/ocs/v2.php/cloud/user?format=json'
+}
+[[ $(check_fixture) == 200 ]]
+operations/acceptance cleanup
+operations/acceptance cleanup
+[[ ! -f $state.json && $(cat "$state.clean") == "$release" ]]
 stage=household
 membermail="tester-$(openssl rand -hex 8)@mdservice.test"
 house="family-$(openssl rand -hex 5)"
