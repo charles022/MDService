@@ -49,6 +49,7 @@ type BrowserBindings struct {
 	state        string
 	unhealthy    bool
 	checkSession func(context.Context, browserSession) error
+	probes       map[string]*sessionProbe
 	tickets      map[string]ticket
 	browsers     map[string]browserSession
 	credentials  map[[32]byte]credential
@@ -57,6 +58,7 @@ type BrowserBindings struct {
 func NewBrowserBindings() *BrowserBindings {
 	return &BrowserBindings{
 		tickets:     make(map[string]ticket),
+		probes:      make(map[string]*sessionProbe),
 		browsers:    make(map[string]browserSession),
 		credentials: make(map[[32]byte]credential),
 	}
@@ -162,6 +164,7 @@ func (b *BrowserBindings) remove(portal string) {
 		return
 	}
 	delete(b.browsers, portal)
+	delete(b.probes, portal)
 	for hash, grant := range b.credentials {
 		if grant.portal == portal {
 			delete(b.credentials, hash)
@@ -352,7 +355,7 @@ func (b *BrowserBindings) Identity(ctx context.Context, r *http.Request) (string
 		if !attached || cookieValue(r, mediaCookie) != session.mediaID {
 			return "", ErrUnauthorized
 		}
-		if err := b.liveSession(ctx, session); err != nil {
+		if err := b.liveSession(ctx, grant.portal, session); err != nil {
 			return "", err
 		}
 	}

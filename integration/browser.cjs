@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict')
 const { randomUUID } = require('node:crypto')
 const https = require('node:https')
+const fs = require('node:fs')
 const { chromium } = require('playwright')
 
 function auth(deviceId, token) {
@@ -59,30 +60,55 @@ async function verifyActiveRevocation(url, headers, revoke) {
 		'active Jellyfin media must stop within five seconds')
 }
 
+async function signIn(browser, mediaPage, user, password, factor) {
+	const context = await browser.newContext({ ignoreHTTPSErrors: new URL(mediaPage).hostname.endsWith('.mdservice.test'), viewport: { width: 1280, height: 900 } })
+	const page = await context.newPage()
+	let failures = 0
+	page.on('requestfailed', req => { if (req.failure()?.errorText.includes('ERR_NETWORK_CHANGED')) failures++ })
+	for (let attempt = 1; ; attempt++) {
+		try {
+			const response = await page.goto(mediaPage)
+			assert.ok(response.ok(), 'Nextcloud login response HTTP ' + response.status())
+			await page.locator('input[name="user"]').waitFor({ timeout: 12000 })
+			break
+		} catch (error) {
+			console.log('Login readiness check', attempt, 'network changes', failures, 'redirected', page.url().includes('login'))
+			if (attempt >= 3 || !failures) throw error
+		}
+	}
+	await page.locator('input[name="user"]').fill(user)
+	await page.locator('input[name="password"]').fill(password)
+	await page.locator('input[name="password"]').press('Enter')
+	if (factor) {
+		await page.getByRole('link', { name: 'Use backup code' }).waitFor()
+		if (await page.locator('.two-factor-provider').count()) await page.locator('.two-factor-provider').first().click()
+		const challenge = page.locator('input[name=challenge]')
+		await challenge.fill(factor())
+		await challenge.press('Enter')
+	}
+	await page.getByRole('link', { name: 'Connect Media' }).click()
+	const consent = page.getByRole('button', { name: 'Allow', exact: true })
+	await consent.or(page.locator('iframe[title="Media"]')).first().waitFor()
+	if (await consent.isVisible()) await consent.click()
+	await page.waitForURL(mediaPage)
+	const frame = page.frameLocator('iframe[title="Media"]')
+	const storage = await frame.locator('body').evaluate(() => ({
+		credentials: JSON.parse(localStorage.getItem('jellyfin_credentials')),
+		deviceId: localStorage.getItem('_deviceId2'),
+	}))
+	const session = storage.credentials?.Servers?.[0]
+	assert.ok(session?.AccessToken, 'OIDC must mint a real Jellyfin browser session')
+	return { context, page, frame, headers: auth(storage.deviceId, session.AccessToken) }
+}
+
 async function main() {
 	const files = process.env.FILES_ORIGIN
 	const media = process.env.MEDIA_ORIGIN
 	const mediaPage = files + '/index.php/apps/mdmedia/'
-	const browser = await chromium.launch()
+	const address = (await require('node:dns').promises.lookup('files.mdservice.test', { family: 4 })).address
+	const browser = await chromium.launch({ args: ['--host-resolver-rules=MAP *.mdservice.test ' + address] })
 	try {
-		const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1280, height: 900 } })
-		const page = await context.newPage()
-		await page.goto(mediaPage)
-		await page.locator('input[name="user"]').fill(process.env.MDS_USERNAME)
-		await page.locator('input[name="password"]').fill(process.env.MDS_PASSWORD)
-		await page.locator('input[name="password"]').press('Enter')
-		await page.getByRole('link', { name: 'Connect Media' }).click()
-		await page.getByRole('button', { name: 'Allow', exact: true }).click()
-		await page.waitForURL((url) => url.origin === files && url.pathname.endsWith('/apps/mdmedia/'))
-		const frame = page.frameLocator('iframe[title="Media"]')
-		const storage = await frame.locator('body').evaluate(() => ({
-			credentials: JSON.parse(localStorage.getItem('jellyfin_credentials')),
-			deviceId: localStorage.getItem('_deviceId2'),
-		}))
-		const session = storage.credentials?.Servers?.[0]
-		assert.ok(session?.AccessToken, 'OIDC must mint a real Jellyfin browser session')
-
-		const headers = auth(storage.deviceId, session.AccessToken)
+		const { context, page, frame, headers } = await signIn(browser, mediaPage, process.env.MDS_USERNAME, process.env.MDS_PASSWORD)
 		const detached = await browser.newContext({ ignoreHTTPSErrors: true })
 		try {
 			const response = await detached.request.get(media + '/Users/Me', { headers })
@@ -95,6 +121,38 @@ async function main() {
 		const library = await result.json()
 		assert.equal(library.TotalRecordCount, 1, 'browser member must see exactly one authorized clip')
 		assert.equal(library.Items[0].Name, process.env.MDS_CLIP)
+		const item = library.Items[0].Id
+		const history = '/UserItems/' + item + '/UserData'
+		const initial = await context.request.get(media + history, { headers })
+		assert.equal(initial.status(), 200)
+		const updated = await context.request.post(media + history, {
+			headers, data: { ...await initial.json(), PlaybackPositionTicks: 60000000 },
+		})
+		assert.ok(updated.ok(), 'save playback position')
+		assert.equal((await (await context.request.get(media + history, { headers })).json()).PlaybackPositionTicks, 60000000)
+		for (const [origin, user, pass, title] of [
+			[media, process.env.MDS_PEER, process.env.MDS_PEER_PASS, process.env.MDS_PRIVATE],
+			[process.env.MDS_OTHER, process.env.MDS_OUTSIDER, process.env.MDS_OUTSIDER_PASS, process.env.MDS_EXTERNAL],
+		]) {
+			console.log('Checking private access for ' + (origin === media ? 'household member' : 'other household'))
+			const peer = await signIn(browser, mediaPage, user, pass)
+			const request = peer.context.request
+			const options = { headers: peer.headers }
+			const visible = await request.get(origin + '/Items?Recursive=true&IncludeItemTypes=Movie', options)
+			assert.equal(visible.status(), 200)
+			const movies = await visible.json()
+			assert.ok(movies.TotalRecordCount === 1 && movies.Items[0].Name === title, 'only own movies visible')
+			for (const route of [history, '/Items/' + item + '/Images/Primary', '/Videos/' + item + '/stream?static=true',
+				'/Videos/' + item + '/master.m3u8', '/Items/' + item + '/Download', '/Items/' + item + '/PlaybackInfo']) {
+				const result = await request.get(origin + route, options)
+				assert.ok([400, 401, 403, 404].includes(result.status()),
+					'private owner resource must be inaccessible in ' + route.split('/')[1] + ' (HTTP ' + result.status() + ')')
+			}
+			await peer.context.close()
+		}
+		console.log('Playback position and private movie, artwork, history and direct-stream isolation passed.')
+		const crossed = await context.request.get(process.env.MDS_OTHER + '/Users/Me', { headers })
+		assert.equal(crossed.status(), 401, 'a credential cannot cross media origins')
 		const index = await context.request.get(media + '/web/index.html')
 		assert.ok(index.headers()['content-security-policy'].includes('frame-ancestors ' + files))
 		const callback = await context.request.get(media + '/sso/OIDC/Callback/morandata')
@@ -102,9 +160,9 @@ async function main() {
 		console.log('Nextcloud Media navigation, top-level OIDC and embedded library passed.')
 
 		const itemId = encodeURIComponent(library.Items[0].Id)
-		await page.goto(files + '/index.php/apps/files/')
+		await page.goto(files + '/index.php/apps/files/files?dir=/Movies')
 		await page.waitForFunction(() => window._nc_files_scope?.v4_0?.fileActions?.has('mdmedia:play'))
-		const row = page.locator('[data-cy-files-list-row]').filter({ hasText: process.env.MDS_CLIP })
+		const row = page.locator('[data-cy-files-list-row]').filter({ hasText: process.env.MDS_CLIP }).filter({ hasNotText: '.srt' })
 		await row.click({ button: 'right' })
 		await page.locator('[data-cy-files-list-row-action="mdmedia:play"]').click()
 		await page.waitForURL((url) => url.origin === files && url.pathname.includes('/apps/mdmedia/play/'))
@@ -126,12 +184,17 @@ async function main() {
 
 		await page.reload()
 		await page.getByRole('heading', { name: 'MoranData Media' }).waitFor()
-		await page.screenshot({ path: 'desktop.png', mask: [page.locator('.header-end'), page.locator('iframe')] })
-		await page.setViewportSize({ width: 390, height: 844 })
-		await page.emulateMedia({ colorScheme: 'dark' })
-		assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
-			'the Media controls must fit the mobile viewport')
-		await page.screenshot({ path: 'mobile.png', mask: [page.locator('.header-end'), page.locator('iframe')] })
+		for (const [layout, width, height] of [['desktop', 1280, 900], ['mobile', 390, 844]]) {
+			await page.setViewportSize({ width, height })
+			for (const colorScheme of ['light', 'dark']) {
+				await page.emulateMedia({ colorScheme })
+				await page.getByRole('link', { name: 'Pair a device' }).waitFor()
+				assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+					'Media controls must fit the viewport')
+				await page.screenshot({ path: layout + '-' + colorScheme + '.png',
+					mask: [page.locator('.header-end'), page.locator('iframe')] })
+			}
+		}
 
 		const deviceId = randomUUID()
 		const deviceHeaders = auth(deviceId)
@@ -148,8 +211,10 @@ async function main() {
 		})
 		assert.equal(paired.status(), 200, 'paired client can exchange its Quick Connect secret')
 		const native = await paired.json()
-		assert.equal(native.User.Id, session.UserId)
+		assert.equal(native.User.Name, process.env.MDS_USERNAME)
 		const nativeHeaders = auth(deviceId, native.AccessToken)
+		assert.equal((await context.request.get(media + "/Users/Me", { headers: nativeHeaders })).status(), 200, "device authorized immediately after exchange")
+		fs.writeFileSync('check.conf', 'header = ' + JSON.stringify('Authorization: ' + nativeHeaders.Authorization) + '\n', { mode: 0o600 })
 		console.log('Upstream Quick Connect pairing passed.')
 
 		await page.goto(mediaPage)
@@ -176,6 +241,15 @@ async function main() {
 		}
 
 		const streamUrl = media + '/Videos/' + itemId + '/stream?static=true'
+		const seek = await context.request.get(streamUrl, { headers: { ...nativeHeaders, Range: 'bytes=4096-5119' } })
+		assert.equal(seek.status(), 206)
+		assert.equal((await seek.body()).length, 1024)
+		const info = await context.request.get(media + '/Items/' + itemId + '/PlaybackInfo', { headers: nativeHeaders })
+		assert.equal(info.status(), 200)
+		const streams = (await info.json()).MediaSources[0].MediaStreams
+		assert.equal(streams.filter(s => s.Type === 'Audio').length, 2)
+		assert.ok(streams.some(s => s.Type === 'Subtitle' && s.IsExternal))
+		console.log('Range seeking, dual audio and external subtitle discovery passed.')
 		await verifyActiveRevocation(streamUrl, nativeHeaders, async () => {
 			const credentials = Buffer.from(process.env.MDS_USERNAME + ':' + process.env.MDS_PASSWORD).toString('base64')
 			const member = await browser.newContext({ ignoreHTTPSErrors: true })
@@ -185,6 +259,12 @@ async function main() {
 					headers: { Authorization: 'Basic ' + credentials, 'OCS-APIRequest': 'true' },
 				})
 				assert.equal(deleted.status(), 200, 'Nextcloud must complete the share deletion')
+				const unaffected = await context.request.get(streamUrl, { headers: { ...nativeHeaders, Range: 'bytes=0-100' } })
+				assert.equal(unaffected.status(), 206, 'share revocation must preserve owner playback')
+				const removed = await member.request.delete(files + '/remote.php/dav/files/' +
+					process.env.MDS_USERNAME + '/Movies/' + process.env.MDS_CLIP + '.mp4',
+					{ headers: { Authorization: 'Basic ' + credentials } })
+				assert.equal(removed.status(), 204, 'file deletion must complete')
 			} finally {
 				await member.close()
 			}
@@ -198,9 +278,11 @@ async function main() {
 	}
 }
 
-main().catch((error) => {
+module.exports = { auth, signIn, verifyActiveRevocation }
+
+if (require.main === module) main().catch((error) => {
 	let message = error.message.replace(/([?&])[^\s"']+/g, '$1[redacted]')
-	for (const name of ['MDS_USERNAME', 'MDS_PASSWORD', 'MDS_CLIP']) {
+	for (const name of Object.keys(process.env).filter(name => name.startsWith('MDS_'))) {
 		if (process.env[name]) message = message.replaceAll(process.env[name], '[redacted]')
 	}
 	console.error(message)

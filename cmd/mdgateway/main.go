@@ -189,7 +189,20 @@ func loadRoutes(config, filesHost, filesUpstream string, bindings *edge.BrowserB
 				}
 				return 0, edge.ErrUnauthorized
 			}
-			return control.CheckRevision(ctx, manager, id, uid)
+			item, err := edge.ContentID(r)
+			if err != nil {
+				return 0, err
+			}
+			var epoch uint64
+			if item != "" && control.DirectItem(r) == "" {
+				epoch, err = control.CheckItemRevision(ctx, manager, id, uid, item)
+			} else {
+				epoch, err = control.CheckRevision(ctx, manager, id, uid, r)
+			}
+			if errors.Is(err, control.ErrForbidden) {
+				return 0, edge.ErrUnauthorized
+			}
+			return epoch, err
 		})
 	}
 	bindings.BindPortal(files, origins)

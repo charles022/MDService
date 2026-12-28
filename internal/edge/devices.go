@@ -157,11 +157,47 @@ func (b *BrowserBindings) Devices() http.Handler {
 	return mux
 }
 
-func (b *BrowserBindings) liveSession(ctx context.Context, s browserSession) error {
+type sessionProbe struct {
+	done chan struct{}
+	err  error
+}
+
+// Requests sharing a portal session also share its in-flight check. Retain
+// no positive cache: the next check observes revocation immediately.
+func (b *BrowserBindings) liveSession(ctx context.Context, portal string, s browserSession) error {
 	if b.checkSession == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
-	defer cancel()
-	return b.checkSession(ctx, s)
+	b.mu.Lock()
+	if current, ok := b.browsers[portal]; !ok || current != s {
+		b.mu.Unlock()
+		return ErrUnauthorized
+	}
+	probe := b.probes[portal]
+	if probe == nil {
+		probe = &sessionProbe{done: make(chan struct{})}
+		b.probes[portal] = probe
+		go func() {
+			// A canceled thumbnail request must not cancel playback's proof.
+			shared, cancel := context.WithTimeout(context.Background(), 1300*time.Millisecond)
+			defer cancel()
+			err := b.checkSession(shared, s)
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.probes[portal] != probe {
+				err = ErrUnauthorized
+			} else {
+				delete(b.probes, portal)
+			}
+			probe.err = err
+			close(probe.done)
+		}()
+	}
+	b.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-probe.done:
+		return probe.err
+	}
 }

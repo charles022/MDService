@@ -14,7 +14,7 @@ type Authorization func(context.Context, *http.Request) (uint64, error)
 // tunneled WebSocket. Buffered bytes already sent to the client are irreversible.
 func Guard(upstream http.Handler, authorize Authorization) http.Handler {
 	const interval = time.Second
-	const deadline = time.Second
+	const deadline = 1500 * time.Millisecond
 
 	check := func(ctx context.Context, request *http.Request) (uint64, error) {
 		ctx, cancel := context.WithTimeout(ctx, deadline)
