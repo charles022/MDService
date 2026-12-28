@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# Sourced by stack after checking paths and route identifiers.
+network() {
+    cat > "$quad/$prefix-$1.network" <<EOF
+[Network]
+NetworkName=$prefix-$1
+Internal=$2
+EOF
+}
+
+container() {
+    local name=$prefix-$1
+    services+=("$name.service")
+    {
+        cat <<EOF
+[Unit]
+PartOf=$prefix.target
+ConditionPathExists=!$state/recovery.pending
+$3
+[Service]
+Restart=always
+SuccessExitStatus=143
+RestartSec=5
+TimeoutStartSec=300
+TimeoutStopSec=180
+[Container]
+ContainerName=$name
+Image=$2
+Pull=never
+NoNewPrivileges=true
+StopTimeout=120
+EOF
+        cat
+    } > "$quad/$name.container"
+}
+
+timer() {
+    local name=$prefix-$1 dependency="PartOf=$prefix.target"
+    # Backup must outlive the temporary stop of the application target.
+    if [[ $1 == backup ]]; then dependency=''; fi
+    cat > "$units/$name.service" <<EOF
+[Unit]
+$dependency
+After=$prefix-nextcloud.service
+ConditionPathExists=$live/.release
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+WorkingDirectory=$app
+ExecStart=$3
+UMask=0077
+EOF
+    cat > "$units/$name.timer" <<EOF
+[Unit]
+PartOf=$prefix.target
+ConditionPathExists=!$state/recovery.pending
+[Timer]
+OnCalendar=$2
+Persistent=true
+EOF
+    services+=("$name.timer")
+}
+
+render() {
+    local id authority plugin assets_dir="$app/assets" listen=127.0.0.1
+    local -a services=()
+    mkdir -p "$quad" "$units"
+    if [[ $lab_mode == false && -f $state/public ]]; then listen=0.0.0.0; fi
+    network data true
+    network management true
+    network files true
+    if [[ $lab_mode == false ]]; then echo "Subnet=10.231.72.0/29" >> "$quad/$prefix-files.network"; fi
+    network mail "$lab_mode"
+    network ingress false
+    container postgres "$POSTGRES_IMAGE" "" <<EOF
+Network=$prefix-data.network
+Environment=POSTGRES_DB=mdservice POSTGRES_USER=mdservice POSTGRES_PASSWORD_FILE=/run/db-password
+Volume=$live/postgres:/var/lib/postgresql/data:z
+Volume=$live/credentials/db-postgres:/run/db-password:ro,z
+EOF
+    container redis "$REDIS_IMAGE" "" <<EOF
+Network=$prefix-data.network
+Volume=$live/credentials/redis.conf:/run/redis.conf:ro,z
+Tmpfs=/data:rw,nodev,nosuid
+Exec=redis-server /run/redis.conf
+EOF
+    local trust=''
+    if [[ $lab_mode == true ]]; then
+        trust="Volume=$secrets/tls/roots.pem:/etc/ssl/certs/ca-certificates.crt:ro,z"
+    fi
+    container nextcloud "$NEXTCLOUD_IMAGE" "Wants=$prefix-postgres.service $prefix-redis.service
+After=$prefix-postgres.service $prefix-redis.service" <<EOF
+Network=$prefix-data.network
+Network=$prefix-files.network
+Network=$prefix-mail.network
+Environment=POSTGRES_HOST=$prefix-postgres POSTGRES_DB=mdservice POSTGRES_USER=mdservice POSTGRES_PASSWORD_FILE=/run/db-password
+Environment=REDIS_HOST=$prefix-redis REDIS_HOST_PASSWORD_FILE=/run/redis-password
+Environment=NEXTCLOUD_ADMIN_USER=$(cat "$live/credentials/username") NEXTCLOUD_ADMIN_PASSWORD_FILE=/run/admin-password
+Environment=NEXTCLOUD_TRUSTED_DOMAINS=$files OVERWRITEHOST=$files OVERWRITEPROTOCOL=https OVERWRITECLIURL=https://$files
+Environment=APACHE_DISABLE_REWRITE_IP=1 TRUSTED_PROXIES=10.231.72.0/29
+Volume=$live/credentials/db-nextcloud:/run/db-password:ro,z
+Volume=$live/credentials/redis-nextcloud:/run/redis-password:ro,z
+Volume=$live/credentials/admin:/run/admin-password:ro,z
+Volume=$live/web:/var/www/html:z
+Volume=$live/media/originals:/var/www/html/data:z
+Volume=$assets_dir/oidc:/var/www/html/custom_apps/oidc:ro,z
+Volume=$assets_dir/mdmedia:/var/www/html/custom_apps/mdmedia:ro,z
+Volume=$state/events:/events:ro,z
+Volume=$state/devices:/devices:ro,z
+Volume=$state/budget:/budget:ro,z
+$trust
+LogDriver=none
+EOF
+    local manager_networks='' gateway_networks='' gpu='' dependency=''
+    if [[ $lab_mode == false ]]; then
+        cat > "$units/$prefix-cdi.service" <<EOF
+[Unit]
+PartOf=$prefix.target
+ConditionPathExists=!$state/recovery.pending
+[Service]
+Type=oneshot
+RemainAfterExit=true
+ExecStart=/usr/bin/python3 $app/model_containers.py refresh
+UMask=0077
+EOF
+        dependency="Requires=$prefix-cdi.service
+After=$prefix-cdi.service"
+        gpu="GlobalArgs=--cdi-spec-dir=$HOME/.local/share/model-workflow/nvidia/cdi
+AddDevice=nvidia.com/gpu=all
+SecurityLabelType=mdservice_gpu_t"
+    fi
+    for id in "${ids[@]}"; do
+        authority="$id.media.$domain"
+        network "private-$id" true
+        manager_networks+="Network=$prefix-private-$id.network"$'\n'
+        gateway_networks+="Network=$prefix-private-$id.network"$'\n'"NetworkAlias=$authority"$'\n'
+        plugin=SSO-OIDC-Authentication_2.2.0.0
+        container "jellyfin-$id" "$JELLYFIN_IMAGE" "$dependency" <<EOF
+Network=$prefix-private-$id.network
+Volume=$live/jellyfin/$id:/config:z
+Volume=$assets_dir/$plugin:/config/plugins/$plugin:ro,z
+Volume=$live/media/projection/$id/mount:/media:ro,z
+Volume=$data/cache/$id:/cache:z
+$gpu
+$trust
+LogDriver=none
+EOF
+        if [[ -f $live/ready/$id ]]; then
+            local watcher="$prefix-media-$id.service"
+            services+=("$watcher")
+            cat > "$units/$watcher" <<EOF
+[Unit]
+PartOf=$prefix.target
+ConditionPathExists=!$state/recovery.pending
+After=$prefix-nextcloud.service $prefix-jellyfin-$id.service $prefix-manager.service
+[Service]
+WorkingDirectory=$app
+ExecStart=$app/operations/media $id $prefix-nextcloud $prefix-manager --watch
+Restart=always
+RestartSec=5
+UMask=0077
+EOF
+        fi
+    done
+    container manager "$GO_IMAGE" "" <<EOF
+Network=$prefix-management.network
+$manager_networks
+$trust
+RunInit=true
+Volume=$app/bin/mdmanager:/usr/local/bin/mdmanager:ro,z
+Volume=$state/control:/control:z
+Volume=$state/status:/status:z
+Volume=$state/events:/events:z
+Volume=$live/manager:/manager:z
+Volume=$live/media:/live:z
+Volume=$live/credentials/households:/secrets:ro,z
+Exec=/usr/local/bin/mdmanager -socket /control/control.sock -state /manager/journal.json -status /status/status.sock -events /events/events.sock -event-group 33 serve
+EOF
+    container gateway "$GO_IMAGE" "After=$prefix-manager.service $prefix-nextcloud.service" <<EOF
+Network=$prefix-ingress.network
+Network=$prefix-files.network
+NetworkAlias=$files
+$gateway_networks
+PublishPort=$listen:$port:443
+RunInit=true
+Volume=$app/bin/mdgateway:/usr/local/bin/mdgateway:ro,z
+Volume=$state/status:/status:ro,z
+Volume=$state/devices:/devices:z
+Volume=$live/gateway:/gateway:z
+Volume=$secrets/tls:/tls:ro,z
+Exec=/usr/local/bin/mdgateway -listen 0.0.0.0:443 -files-host $files -files-upstream $prefix-nextcloud:80 -cert /tls/cert.pem -key /tls/key.pem -control /status/status.sock -config /gateway/routes.json -devices /devices/devices.sock -state /gateway/devices.json
+EOF
+    if [[ $lab_mode == false ]]; then
+        timer cron '*:0/5' "/usr/bin/podman exec --user www-data $prefix-nextcloud php -f /var/www/html/cron.php"
+        timer monitor '*:0/15' "$app/operations/stack status"
+        timer pressure '*:*' "$app/operations/stack pressure"
+        timer renew '*-*-* 03,15:20:00' "$app/operations/cloud renew"
+        if [[ $listen == 0.0.0.0 ]]; then
+            timer dns '*:0/5' "$app/operations/cloud update"
+        fi
+        timer backup '*-*-* 02:15:00 UTC' "$app/operations/stack backup"
+    fi
+    cat > "$units/$prefix.target" <<EOF
+[Unit]
+Description=MoranData private file and media services
+ConditionPathExists=!$state/recovery.pending
+Wants=${services[*]}
+[Install]
+WantedBy=default.target
+EOF
+    local errors
+    if ! errors=$(QUADLET_UNIT_DIRS="$quad" /usr/libexec/podman/quadlet -user -dryrun 2>&1 >/dev/null); then
+        grep -v 'Loading source' <<< "$errors" >&2
+        fail 'Quadlet validation failed.'
+    fi
+    if [[ ${1:-} != --dry-run ]]; then systemctl --user daemon-reload; fi
+}

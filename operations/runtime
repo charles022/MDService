@@ -1,0 +1,143 @@
+# Shared host-side provisioning for operations/stack and the disposable drill.
+source integration/images.env
+source operations/quadlets
+
+fail() { echo "$*" >&2; exit 1; }
+ctl() { systemctl --user "$@"; }
+occ() { podman exec --user www-data "$prefix-nextcloud" php /var/www/html/occ "$@"; }
+
+secret() {
+    if [[ ! -f $1 ]]; then
+        [[ ! -e $live/.release ]] || fail 'Missing service credential. Recover a verified backup.'
+        openssl rand -hex 32 > "$1"
+    fi
+    [[ -s $1 && -O $1 && $(stat -c %a "$1") == 600 && ! -L $1 ]] || fail 'Invalid service credential.'
+}
+
+# File-backed secrets are read by different mapped users. Never send the
+# database or cache credentials via the process environment or command line.
+prepare() {
+    mkdir -p "$live"/{postgres,web,media/originals,media/projection,manager,gateway,credentials,jellyfin,ready}
+    mkdir -p "$data"/{cache,snapshots,repository} "$state"/{events,devices,control,status,budget} "$secrets"/tls "$live/credentials/households"
+    if [[ ! -e $secrets/households && ! -L $secrets/households ]]; then
+        ln -s "$live/credentials/households" "$secrets/households"
+    fi
+    [[ $(realpath "$secrets/households") == "$live/credentials/households" ]] || fail 'Unexpected household credential path.'
+    local keys=$live/credentials key
+    for key in db redis admin; do secret "$keys/$key.key"; done
+    if [[ ! -s $keys/username ]]; then
+        [[ ! -e $live/.release ]] || fail 'Missing operator identifier. Recover a verified backup.'
+        printf 'operator-%s\n' "$(openssl rand -hex 8)" > "$keys/username"
+    fi
+    if [[ ! -e $live/gateway/routes.json ]]; then
+        [[ ! -e $live/.release ]] || fail 'Missing route table. Recover a verified backup.'
+        echo '{}' > "$live/gateway/routes.json"
+    fi
+    {
+        printf 'save ""\nappendonly no\nrequirepass '
+        cat "$keys/redis.key"
+    } > "$keys/redis-config"
+    podman unshare bash -eu -c '
+        cd "$1"
+        install -o 999 -g 999 -m 0400 db.key db-postgres
+        install -o 999 -g 999 -m 0400 redis-config redis.conf
+        install -o 33 -g 33 -m 0400 db.key db-nextcloud
+        install -o 33 -g 33 -m 0400 redis.key redis-nextcloud
+        install -o 33 -g 33 -m 0400 admin.key admin
+        chown 0:33 "$2/events" "$2/devices" "$2/budget"
+        chmod 0750 "$2/events" "$2/devices" "$2/budget"
+        chown 33:33 "$3/media/originals"
+    ' -- "$keys" "$state" "$live"
+}
+
+routes() {
+    local id
+    jq -e 'type=="object" and all(keys[];test("^[a-z][a-z0-9-]{0,61}[a-z0-9]$"))' "$live/gateway/routes.json" >/dev/null
+    mapfile -t ids < <(jq -r 'keys[]' "$live/gateway/routes.json")
+    for id in "${ids[@]}"; do
+        [[ -s "$secrets/households/$id.json" ]] || fail 'Missing Jellyfin credential. Recover a verified backup.'
+        mkdir -p "$live/media/projection/$id/mount" "$live/jellyfin/$id" "$data/cache/$id"
+    done
+}
+
+add_route() {
+    local id=$1 streams=$2 routes_file=$live/gateway/routes.json private=$secrets/households/$1.json
+    [[ $id =~ ^[a-z][a-z0-9-]{0,61}[a-z0-9]$ && $streams =~ ^[1-9][0-9]{0,5}$ ]] || fail 'Invalid household or stream count.'
+    if [[ ! -f $private ]]; then
+        [[ ! -e $live/jellyfin/$id ]] || fail 'Missing household credential. Restore it before proceeding.'
+        openssl rand -hex 32 | jq -Rn --arg url "http://$prefix-jellyfin-$id:8096" --arg username "operator-$(openssl rand -hex 8)" \
+            '{url:$url,username:$username,password:input}' > "$private.pending"
+        mv "$private.pending" "$private"
+    fi
+    jq --arg id "$id" --arg host "$id.media.$domain" --arg upstream "$prefix-jellyfin-$id:8096" \
+        --argjson streams "$streams" '.[$id]={host:$host,upstream:$upstream,streams:$streams}' \
+        "$routes_file" > "$routes_file.pending"
+    mv "$routes_file.pending" "$routes_file"
+    routes
+}
+
+start() {
+    routes
+    render
+    ctl start "$prefix.target"
+}
+
+stop() {
+    # Stopping the target alone may return while PartOf= clients are still
+    # flushing. Ask systemd to wait for each concrete service job as well.
+    local -a members
+    read -r -a members <<< "$(ctl show "$prefix.target" -p Wants --value)"
+    ctl stop "$prefix.target" "${members[@]}"
+    # A forced stop cannot qualify as an application-consistent snapshot.
+    if [[ ${1:-} != discard ]] && ctl is-failed --quiet "$prefix-postgres.service" "$prefix-nextcloud.service" "$prefix-jellyfin-*.service"; then
+        fail 'Application shutdown was not clean.'
+    fi
+    # Check for stragglers before making an application-consistent snapshot.
+    local running
+    running=$(podman ps --filter "name=^$prefix-" --format '{{.Names}}')
+    [[ -z $running ]] || fail 'At least one service did not stop.'
+}
+
+ready() {
+    local deadline=$((SECONDS+240)) svc
+    ctl is-active --quiet "$prefix.target" || fail 'Application target is inactive.'
+    for svc in gateway manager nextcloud postgres redis; do
+        ctl is-active --quiet "$prefix-$svc.service" || fail "Inactive service: $svc"
+    done
+    local trust=()
+    if [[ $lab_mode == true ]]; then trust=(--cacert "$secrets/tls/cert.pem"); fi
+    until curl --silent --fail --max-time 5 --connect-to "$files:443:127.0.0.1:$port" "${trust[@]}" "https://$files/status.php" | jq -e '.installed and .versionstring == "35.0.4" and (.maintenance|not)' >/dev/null; do
+        if (( SECONDS > deadline )); then fail 'Nextcloud did not become ready.'; fi
+        sleep 1
+    done
+    [[ -S $state/control/control.sock && -S $state/status/status.sock && -S $state/devices/devices.sock ]] ||
+        fail 'Management socket unavailable.'
+    local id
+    for id in "${ids[@]}"; do
+        until podman exec "$prefix-manager" curl -fsS --max-time 5 "http://$prefix-jellyfin-$id:8096/System/Info/Public" 2>/dev/null |
+            jq -e '.Version=="12.4" or .Version=="12.4.0"' >/dev/null; do
+            if (( SECONDS > deadline )); then fail 'Jellyfin did not become ready.'; fi
+            sleep 1
+        done
+    done
+}
+
+attach() {
+    local network=$prefix-$1 service=$prefix-$2
+    shift 2
+    if ! podman inspect --format '{{json .NetworkSettings.Networks}}' "$service" |
+        jq -e --arg net "$network" 'has($net)' >/dev/null; then
+        podman network connect "$@" "$network" "$service"
+    fi
+}
+
+connect_household() {
+    local id=$1
+    render
+    ctl start "$prefix-private-$id-network.service" "$prefix-jellyfin-$id.service"
+    # Match the rendered network topology without interrupting other streams.
+    attach "private-$id" manager
+    attach "private-$id" gateway --alias "$files" --alias "$id.media.$domain"
+    podman kill --signal HUP "$prefix-gateway" >/dev/null
+    ready
+}

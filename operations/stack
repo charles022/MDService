@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# Private service manager. Run via operations/as-service from a separate checkout.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+source operations/runtime
+source operations/recovery
+[[ $(id -un) == mdservice && $HOME == /var/lib/mdservice && $(pwd -P) == "$(realpath "$HOME/app")" ]] ||
+    fail 'Run operations/as-service operations/stack COMMAND.'
+[[ $(getenforce) == Enforcing && $(podman info --format '{{.Host.Security.Rootless}}') == true ]] ||
+    fail 'Rootless Podman with enforcing SELinux is required.'
+prefix=mdservice
+domain=morandata.com
+files=files.$domain
+port=8443
+lab_mode=false
+app=$HOME/app
+state=$HOME/state
+secrets=$HOME/secrets
+quad=$HOME/.config/containers/systemd
+units=$HOME/.config/systemd/user
+data=/data/MDService
+live=$data/live/current
+[[ -O $data && ! -L $data && $(stat -c '%a' "$data") == 700 &&
+   $(findmnt -no FSTYPE --mountpoint /data) == btrfs && $(stat -c %i "$data/live") == 256 ]] ||
+    fail 'Check the MDService data subvolume.'
+mkdir -p "$state"
+exec 9>"$state/stack.lock"
+flock -w 300 9 || fail 'A maintenance operation is in progress.'
+repository=$data/repository
+if [[ -f $state/backup-location && ${1:-} != private && ${1:-} != stop ]]; then
+    repository=$(cat "$state/backup-location")
+    [[ -d $repository && -O $repository && ! -L $repository ]] || fail 'Mount the backup SSD first.'
+fi
+
+private() {
+    if [[ -f $state/budget/enrollment-open ]]; then unlink "$state/budget/enrollment-open"; fi
+    if [[ -f $state/public ]]; then unlink "$state/public"; fi
+    ctl stop "$prefix-dns.timer" "$prefix-dns.service" >/dev/null 2>&1 || true
+    for file in "$HOME"/verified/{private,public}; do
+        if [[ -f $file ]]; then unlink "$file"; fi
+    done
+}
+
+extract_restic() {
+    mkdir -p bin
+    podman run --rm --network none --entrypoint sh "$RESTIC_IMAGE" -c 'cat "$(command -v restic)"' > bin/restic
+    chmod 700 bin/restic
+}
+
+recover_key() (
+    [[ -t 0 && -t 1 && -s $repository/config && ! -e $secrets/backup.key ]] ||
+        fail 'Use a private terminal, a mounted repository and an empty key slot.'
+    extract_restic
+    local key candidate
+    candidate=$(mktemp "$secrets/key-XXXXXXXX")
+    trap 'if [[ -f $candidate ]]; then unlink "$candidate"; fi' EXIT
+    read -rs -p 'Paste the independently saved recovery credential: ' key
+    printf '\n'
+    [[ $key =~ ^[a-f0-9]{64}$ ]] || fail 'Unexpected recovery credential format.'
+    printf '%s' "$key" > "$candidate"
+    unset key
+    MDS_RESTIC_BIN="$app/bin/restic" podman unshare "$PWD/operations/backup" "$repository" "$candidate" list >/dev/null 2>&1 ||
+        fail 'The supplied credential did not unlock this repository.'
+    mv "$candidate" "$secrets/backup.key"
+    echo 'Restored and validated the repository credential.'
+)
+
+build() (
+    cd "$1"
+    source integration/images.env
+    for image in "$NEXTCLOUD_IMAGE" "$POSTGRES_IMAGE" "$REDIS_IMAGE" "$JELLYFIN_IMAGE" "$RESTIC_IMAGE" "$GO_IMAGE" "$NODE_IMAGE"; do
+        [[ $image =~ @sha256:[0-9a-f]{64}$ ]] || fail 'Expected digest-pinned images.'
+        podman image exists "$image" || podman pull --quiet "$image" >/dev/null
+    done
+    make build
+    operations/assets "$PWD/assets"
+    extract_restic
+    python3 model_containers.py setup --image "$JELLYFIN_IMAGE" --security-opt label=type:mdservice_gpu_t >/dev/null
+    MDS_GPU_LABEL=type:mdservice_gpu_t ./integration/gpu
+    touch .built
+)
+
+setup() {
+    [[ -s $secrets/backup.key && -s $secrets/smtp.json && -s $secrets/tls/cert.pem && -s $secrets/tls/key.pem ]] ||
+        fail 'Complete private commissioning and certificate issuance first.'
+    [[ ! -e $state/recovery.pending ]] || fail 'Reconcile the interrupted restore first.'
+    if [[ ! -e .built ]]; then build "$app"; fi
+    if [[ -e $live/.release ]]; then
+        cmp -s .release "$live/.release" || fail 'Release mismatch. Restore the matching application version.'
+    fi
+    if [[ ! -e $repository/config ]]; then
+        [[ ! -e $live/.release ]] || fail 'Restore the encrypted repository before continuing.'
+        restic_task init >/dev/null
+    fi
+    local snapshots
+    snapshots=$(restic_task list)
+    [[ -e $live/.release || -z $snapshots ]] || fail 'A recovery repository exists. Restore it before starting services.'
+    private
+    if ctl is-active --quiet "$prefix.target"; then stop; fi
+    prepare
+    storage_pressure
+    start
+    ready
+    operations/bootstrap nextcloud
+    occ config:system:set mdmedia.enrollment --type boolean --value=false >/dev/null
+    occ background:cron >/dev/null
+    cp .release "$live/.release"
+    ctl enable "$prefix.target"
+    echo 'Private HTTPS ready on loopback TCP 8443. Enrollment remains closed.'
+}
+
+household() {
+    [[ $# == 4 ]] || fail 'Usage: household ID BYTES MEMBERS STREAMS'
+    local id=$1
+    [[ $id =~ ^[a-z][a-z0-9-]{0,61}[a-z0-9]$ && $4 =~ ^[1-9][0-9]{0,5}$ ]] || fail 'Check household name and stream count.'
+    ready
+    storage_pressure
+    podman exec "$prefix-manager" mdmanager -socket /control/control.sock create "$id" >/dev/null
+    operations/accounts create "$id" "https://$id.media.$domain" "$2" "$3" "$4"
+    add_route "$id" "$4"
+    connect_household "$id"
+    operations/bootstrap jellyfin "$id"
+    touch "$live/ready/$id"
+    render
+    ctl start "$prefix-media-$id.service"
+    echo 'Household provisioned. Check media status before inviting an owner.'
+}
+
+status() {
+    routes
+    ready
+    local id
+    ctl is-active --quiet "$prefix.target"
+    for id in postgres redis nextcloud manager gateway backup.timer pressure.timer cron.timer renew.timer monitor.timer; do
+        ctl is-active --quiet "$prefix-$id" || fail "Inactive: $id"
+    done
+    if [[ -e $state/public ]]; then
+        ctl is-active --quiet "$prefix-dns.timer" || fail 'DNS refresh timer inactive.'
+    fi
+    for id in "${ids[@]}"; do
+        ctl is-active --quiet "$prefix-jellyfin-$id.service"
+        ctl is-active --quiet "$prefix-media-$id.service"
+        podman exec "$prefix-manager" mdmanager -socket /control/control.sock status "$id" |
+            jq -e '.revision == .published and (.outstanding | length) == 0' >/dev/null ||
+            fail 'A media view is waiting for reconciliation.'
+    done
+    storage_pressure
+    openssl x509 -in "$secrets/tls/cert.pem" -checkend 1209600 -noout >/dev/null || fail 'Certificate expires within 14 days.'
+    [[ -s $state/last-backup && $(($(date +%s) - $(cat "$state/last-backup"))) -lt 129600 ]] ||
+        fail 'No verified backup in the last 36 hours.'
+    echo 'HTTPS, services, media revisions, storage, certificate and backup age passed.'
+}
+
+switch_release() {
+    local revision=$1
+    [[ $revision =~ ^[a-f0-9]{40}$ && -e $HOME/releases/$revision/.built ]] || fail 'Matching prepared application release required.'
+    ln -s "$HOME/releases/$revision" "$state/switch-$$"
+    mv -Tf "$state/switch-$$" "$HOME/app"
+    cd "$HOME/app"
+}
+
+command=${1:-}
+if (( $# )); then shift; fi
+case $command in
+    recover-key) recover_key ;;
+    build) [[ ! -f .built ]] || fail 'Release already built.'; build "$app" ;;
+    setup) setup ;;
+    start) start; ready ;;
+    stop) stop ;;
+    status) status ;;
+    pressure) storage_pressure ;;
+    household) household "$@" ;;
+    backup) nightly ;;
+    snapshots) restic_task list ;;
+    check) restic_task check ;;
+    restore)
+        [[ $# == 2 && $2 =~ ^[a-z0-9-]{2,64}$ ]] || fail 'Usage: restore SNAPSHOT NAME'
+        restore_tree "$1" "$data/live/recovered-$2"
+        ;;
+    activate|rollback)
+        [[ $# == 1 && $1 =~ ^(recovered|rollback)-[a-z0-9-]+$ ]] || fail 'Use a directory name under live beginning with recovered- or rollback-.'
+        [[ -f .built && -s $secrets/tls/cert.pem && -s $secrets/tls/key.pem ]] ||
+            fail 'Prepare the matching release and TLS credentials first.'
+        private
+        activate_tree "$data/live/$1"
+        ;;
+    migrate)
+        [[ $# == 1 && -d $1 && $(stat -c %d "$1") != "$(stat -c %d "$repository")" ]] ||
+            fail 'Provide an owner-only directory on a separately mounted SSD.'
+        migrate_backup "$1"
+        ;;
+    update)
+        [[ $# == 1 && $1 =~ ^[a-f0-9]{40}$ && -f $HOME/releases/$1/.release ]] || fail 'Supply a staged Git revision.'
+        [[ $(cat .release) != "$1" ]] || fail 'This release is already active.'
+        build "$HOME/releases/$1"
+        nightly
+        stop
+        private
+        next="$data/live/recovered-$(openssl rand -hex 8)"
+        podman unshare cp -a --reflink=always "$live" "$next"
+        cp "$HOME/releases/$1/.release" "$next/.release"
+        activate_tree "$next" update
+        ;;
+    publish)
+        cmp -s .release "$HOME/verified/private" && cmp -s .release "$live/.release" ||
+            fail 'Private verification for this release is missing.'
+        status
+        touch "$state/public"
+        routes
+        render
+        ctl restart "$prefix-gateway.service"
+        ready
+        ctl start "$prefix-dns.timer"
+        ;;
+    enroll)
+        cmp -s .release "$HOME/verified/private" && cmp -s .release "$HOME/verified/public" &&
+            cmp -s .release "$live/.release" && [[ -f $state/public ]] ||
+            fail 'Private and external verification are required.'
+        cmp -s .release "$state/acceptance/$(cat .release).clean" ||
+            fail 'Clean up the synthetic acceptance identities before enrolling anyone.'
+        status
+        occ config:system:set mdmedia.enrollment --type boolean --value=true >/dev/null
+        install -m 0644 .release "$state/budget/enrollment-open"
+        echo 'Invitation enrollment enabled.'
+        ;;
+    private)
+        private
+        ctl stop "$prefix-gateway.service"
+        routes
+        render
+        ctl restart "$prefix-gateway.service"
+        ready
+        occ config:system:set mdmedia.enrollment --type boolean --value=false >/dev/null
+        ;;
+    *) fail 'Commands: build recover-key setup start stop status household backup snapshots check restore activate rollback migrate update publish private enroll' ;;
+esac

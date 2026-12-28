@@ -1,0 +1,59 @@
+# Disposable rootless Quadlets. Source from the repository root.
+source operations/runtime
+lab_mode=true
+prefix=${MDS_LAB_PREFIX:?}
+app=${MDS_LAB_DIR:?}
+port=${MDS_LAB_PORT:-18443}
+[[ $prefix =~ ^mdservice-lab-[a-z0-9]{6,24}$ && $app =~ ^/[a-zA-Z0-9/._-]+$ &&
+    $port =~ ^[0-9]+$ && $port -gt 1024 && $port -lt 65536 &&
+    -O $app && ! -L $app && $(stat -c %a "$app") == 700 ]] || fail 'Invalid disposable deployment parameters.'
+data=$app/data
+live=$data/live/current
+state=$app/run
+secrets=$app/secrets
+quad=$XDG_RUNTIME_DIR/containers/systemd
+units=$XDG_RUNTIME_DIR/systemd/user
+domain=mdservice.test
+files=files.$domain
+export FILES_ORIGIN=https://$files
+[[ ! -e $units/$prefix.target && ! -e $quad/$prefix-gateway.container ]] || fail 'Lab ID already in use.'
+
+lab_cleanup() {
+    local unit
+    stop >/dev/null 2>&1 || true
+    for unit in "$quad/$prefix-"*.network; do
+        [[ -e $unit ]] || continue
+        local name=${unit##*/}
+        ctl stop "${name%.network}-network.service" >/dev/null 2>&1 || true
+        podman network rm "${name%.network}" >/dev/null 2>&1 || true
+    done
+    for unit in "$quad/$prefix-"* "$units/$prefix-"* "$units/$prefix.target"; do
+        [[ ! -f $unit ]] || unlink "$unit"
+    done
+    ctl reset-failed "$prefix-*.service" >/dev/null 2>&1 || true
+    ctl daemon-reload
+    if [[ -d $data ]]; then podman unshare find "$data" -depth -delete; fi
+}
+
+lab_start() {
+    local id
+    if [[ ! -d $app/assets/mdmedia ]]; then operations/assets "$app/assets"; fi
+    if [[ ! -x $app/bin/mdgateway ]]; then
+        mkdir -p "$app/bin"
+        podman run --rm --network none --userns=keep-id \
+            -e GOCACHE=/tmp/go-cache -e XDG_CONFIG_HOME=/tmp/go-config \
+            -v "$PWD:/src:ro,z" -v "$app/bin:/out:z" -w /src "$GO_IMAGE" \
+            go build -trimpath -o /out/ ./cmd/...
+    fi
+    prepare
+    printf "%s\n" "$((128<<30))" > "$state/budget/reserve"
+    chmod 644 "$state/budget/reserve"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=MDService-Integration \
+        -addext "subjectAltName=DNS:$files,DNS:*.media.$domain" \
+        -keyout "$secrets/tls/key.pem" -out "$secrets/tls/cert.pem" >/dev/null 2>&1
+    cat /etc/ssl/certs/ca-certificates.crt "$secrets/tls/cert.pem" > "$secrets/tls/roots.pem"
+    chmod a+r "$secrets/tls"/{cert,roots}.pem
+    for id in "$@"; do add_route "$id" 2; done
+    start
+    ready
+}

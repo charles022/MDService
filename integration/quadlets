@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Cold snapshot, encrypted restore and rollback with real rootless services.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+MDS_LAB_PREFIX="mdservice-lab-$(openssl rand -hex 5)"
+MDS_LAB_DIR=$(mktemp -d /var/tmp/mdservice-recovery-XXXXXXXX)
+export MDS_LAB_DIR MDS_LAB_PREFIX
+export MDS_LAB_PORT=${MDS_LAB_PORT:-23443}
+source operations/lab
+source operations/recovery
+stage=setup
+cleanup() {
+    local status=$?
+    if (( status )); then echo "Deployment verification failed during $stage." >&2; fi
+    if [[ -d $units/$prefix.target.d ]]; then find "$units/$prefix.target.d" -depth -delete; fi
+    lab_cleanup
+    if [[ -n ${migration:-} ]]; then find "$migration" -depth -delete; fi
+    podman unshare find "$MDS_LAB_DIR" -depth -delete
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+checkmodule -M -m -o "$app/mdservice_gpu.mod" operations/mdservice_gpu.te
+semodule_package -o "$app/mdservice_gpu.pp" -m "$app/mdservice_gpu.mod"
+id1=hh-$(openssl rand -hex 6)
+id2=hh-$(openssl rand -hex 6)
+lab_start "$id1"
+stage=hot-add
+initial=$(podman inspect --format '{{.Id}}' "$prefix-gateway" "$prefix-manager" "$prefix-nextcloud" "$prefix-jellyfin-$id1")
+add_route "$id2" 2
+connect_household "$id2"
+[[ $(podman inspect --format '{{.Id}}' "$prefix-gateway" "$prefix-manager" "$prefix-nextcloud" "$prefix-jellyfin-$id1") == "$initial" ]]
+podman exec "$prefix-jellyfin-$id2" getent hosts "$files" >/dev/null
+podman exec "$prefix-manager" curl -fsS --max-time 10 "https://$id2.media.$domain/System/Info/Public" |
+    jq -e '.Version=="12.4" or .Version=="12.4.0"' >/dev/null
+podman exec "$prefix-gateway" test ! -e /control/control.sock
+[[ $(podman exec "$prefix-gateway" curl -sS --unix-socket /status/status.sock -o /dev/null -w '%{http_code}' -X POST "http://localhost/households/$id1") =~ ^(404|405)$ ]]
+(
+    # Compile the production-only CDI, network, timer and ingress variants
+    # in an unregistered directory. Nothing in it is started.
+    lab_mode=false
+    quad=$app/check/quad
+    units=$app/check/units
+    render --dry-run
+    grep -q 'SecurityLabelType=mdservice_gpu_t' "$quad/$prefix-jellyfin-$id1.container"
+    grep -q "^PublishPort=127.0.0.1:$port:443" "$quad/$prefix-gateway.container"
+    for timer_file in "$units/"*.timer; do
+        systemd-analyze calendar "$(sed -n 's/^OnCalendar=//p' "$timer_file")" >/dev/null
+    done
+)
+git rev-parse HEAD > "$app/.release"
+cp "$app/.release" "$live/.release"
+stage=network
+for id in "$id1" "$id2"; do
+    podman exec "$prefix-jellyfin-$id" awk '$2 == "00000000" {exit 1}' /proc/net/route
+    podman exec "$prefix-manager" curl -fsS "http://$prefix-jellyfin-$id:8096/System/Info/Public" |
+        jq -e '.Version=="12.4" or .Version=="12.4.0"' >/dev/null
+    [[ $(podman port "$prefix-jellyfin-$id") == '' ]]
+done
+if podman exec "$prefix-jellyfin-$id1" getent hosts "$prefix-jellyfin-$id2" >/dev/null; then
+    fail 'Sibling Jellyfin host unexpectedly resolved.'
+fi
+podman exec "$prefix-manager" curl -fsS "$FILES_ORIGIN/status.php" | jq -e '.installed' >/dev/null
+[[ $(podman port "$prefix-gateway" 443/tcp) == "127.0.0.1:$port" ]]
+printf 'Private dual household Quadlets and confined policy compilation passed.\n'
+
+stage=pressure
+storage_pressure
+truncate -s 1T "$data/cache/simulated-exhaustion"
+if storage_pressure 2>/dev/null; then fail 'Pressure check accepted an oversized live footprint.'; fi
+[[ $(cat "$state/budget/reserve") == 9223372036854775807 ]]
+unlink "$data/cache/simulated-exhaustion"
+storage_pressure
+printf 'Storage pressure rejection and recovery passed.\n'
+
+stage=backup
+podman run --rm --network none --entrypoint sh "$RESTIC_IMAGE" -c 'cat "$(command -v restic)"' > "$app/bin/restic"
+chmod 700 "$app/bin/restic"
+openssl rand -hex 32 > "$secrets/backup.key"
+restic_task init >/dev/null
+marker=$(openssl rand -hex 20)
+occ config:system:set mdmedia.recovery_probe --value="$marker" >/dev/null
+podman unshare bash -eu -c '
+    dd if=/dev/urandom of="$1/media/originals/$2" bs=64K count=3 status=none
+    chown 33:33 "$1/media/originals/$2"
+    ln "$1/media/originals/$2" "$1/media/projection/$2"
+' -- "$live" "$marker"
+nightly
+stage=migration
+migration=$(mktemp -d /dev/shm/mdservice-XXXXXXXX)
+migrate_backup "$migration"
+[[ -s $data/repository/config && -s $migration/repository/config ]]
+stage=restore
+replacement="$data/live/restore-$(openssl rand -hex 4)"
+restore_tree latest "$replacement"
+podman unshare cmp "$live/media/originals/$marker" "$replacement/media/originals/$marker"
+podman unshare test "$replacement/media/originals/$marker" -ef "$replacement/media/projection/$marker"
+[[ $(podman unshare stat -c %u "$replacement/media/originals/$marker") == 33 ]]
+updated=$(openssl rand -hex 20)
+occ config:system:set mdmedia.recovery_probe --value="$updated" >/dev/null
+stage=failed-start
+# Skip the candidate target with a real systemd condition. The previous
+# deployment must resume privately with the newer database value intact.
+mkdir "$units/$prefix.target.d"
+printf '[Unit]\nConditionPathExists=!%s/.failed-start\n' "$live" > "$units/$prefix.target.d/fault.conf"
+touch "$replacement/.failed-start" "$state/budget/enrollment-open"
+ctl daemon-reload
+set +e
+activate_tree "$replacement"
+rejected=$?
+set -e
+[[ $rejected != 0 && -d $replacement && ! -e $state/budget/enrollment-open && ! -e $state/recovery.pending ]]
+[[ $(occ config:system:get mdmedia.recovery_probe) == "$updated" ]]
+unlink "$replacement/.failed-start"
+find "$units/$prefix.target.d" -depth -delete
+ctl daemon-reload
+printf 'Failed startup rolled back automatically with enrollment closed.\n'
+stage=cutover
+activate_tree "$replacement"
+[[ $(occ config:system:get mdmedia.recovery_probe) == "$marker" ]]
+stage=rollback
+rollback=("$data/live"/rollback-*)
+activate_tree "${rollback[0]}"
+[[ $(occ config:system:get mdmedia.recovery_probe) == "$updated" ]]
+printf 'Restored encrypted data, hard links, mapped ownership, database state, restart and rollback passed.\n'

@@ -1,0 +1,166 @@
+# Run under the stack lock. Restic sees the same mapped UIDs as the containers.
+restic_task() {
+    MDS_RESTIC_BIN="$app/bin/restic" podman unshare "$PWD/operations/backup" \
+        "${repository:-$data/repository}" "$secrets/backup.key" "$@" 2>/dev/null ||
+        fail 'Encrypted repository operation failed. Check free space, credential, repository health and permissions.'
+}
+
+storage_pressure() {
+    local footprint available used reserve backup_dir=${repository:-$data/repository}
+    footprint=$(podman unshare du -sx -B1 --apparent-size "$live" "$data/cache" | awk '{n+=$1} END {printf "%.0f", n}')
+    used=$(du -sx -B1 "$backup_dir" | cut -f1)
+    available=$(df -B1 --output=avail "$data" | tail -1)
+    # Leave room for an initial full encrypted copy and 128 GiB for churn.
+    # df includes any other staged restores, snapshots and retained rollbacks.
+    local budget=$((1<<40)) floor=$((128<<30))
+    reserve=$((floor + (budget > used ? budget - used : 0)))
+    if [[ $(stat -c %d "$backup_dir") != "$(stat -c %d "$data")" ]]; then
+        local backup_available
+        backup_available=$(df -B1 --output=avail "$backup_dir" | tail -1)
+        if (( backup_available >= reserve )); then reserve=$floor; else reserve=9223372036854775807; fi
+    fi
+    if [[ $lab_mode == true ]]; then reserve=$floor; fi
+    # A single in-flight write must fit the remaining live allocation even
+    # if the device itself has ample space. PooledStorage reserves this amount.
+    if (( available - budget + footprint > reserve )); then reserve=$((available - budget + footprint)); fi
+    if (( footprint >= budget || available <= reserve )); then
+        printf '%s\n' 9223372036854775807 > "$state/budget/reserve.new"
+    else
+        printf '%s\n' "$reserve" > "$state/budget/reserve.new"
+    fi
+    chmod 644 "$state/budget/reserve.new"
+    mv "$state/budget/reserve.new" "$state/budget/reserve"
+    if (( footprint >= budget || available <= reserve )); then
+        echo 'Write admission closed. Check the live budget and free space before continuing.' >&2
+        return 1
+    fi
+}
+
+verify_tree() {
+    local tree=$1
+    [[ ! -L $tree && -s $tree/.release && -f $tree/gateway/routes.json &&
+        -d $tree/media/originals && -d $tree/media/projection && -d $tree/credentials/households ]] ||
+        fail 'Incomplete application snapshot.'
+    podman unshare test -f "$tree/web/config/config.php"
+    podman unshare test ! -e "$tree/postgres/postmaster.pid"
+    podman run --rm --pull=never --network none --user postgres \
+        -v "$tree/postgres:/db:ro,z" --entrypoint pg_controldata "$POSTGRES_IMAGE" /db |
+        grep -E '^Database cluster state: +shut down$' >/dev/null ||
+        fail 'PostgreSQL did not shut down cleanly.'
+}
+
+nightly() (
+    set -e
+    routes
+    ready
+    restic_task list >/dev/null
+    # A fixed snapshot path avoids leaking source paths to restore operators.
+    # No software fallback to a full second on-disk copy if reflinks fail.
+    local stage=$data/snapshots/frozen
+    [[ ! -e $stage ]] || fail 'Review the interrupted backup in snapshots/frozen first.'
+    local restart=true
+    trap 'if [[ $restart == true ]]; then ctl start "$prefix.target"; fi' EXIT
+    stop
+    verify_tree "$live"
+    podman unshare cp -a --reflink=always "$live" "$stage"
+    ctl start "$prefix.target"
+    restart=false
+    ready
+    trap 'podman unshare find "$stage" -depth -delete' EXIT
+    restic_task snapshot "$stage"
+    podman unshare find "$stage" -depth -delete
+    trap - EXIT
+    restic_task check >/dev/null
+    restic_task retain
+    date +%s > "$state/last-backup.new"
+    mv "$state/last-backup.new" "$state/last-backup"
+    echo 'Verified encrypted backup and applied retention.'
+)
+
+restore_tree() {
+    local snapshot=$1 destination=$2
+    [[ ! -e $destination && ! -L $destination && -O $(dirname "$destination") ]] ||
+        fail 'Choose a new restore path under an owner-controlled directory.'
+    restic_task restore "$snapshot" "$destination" >/dev/null
+    verify_tree "$destination"
+    echo 'Restore verified. The running deployment is unchanged.'
+}
+
+start_recovery() {
+    if ! cmp -s "$live/.release" "$app/.release"; then
+        switch_release "$(cat "$live/.release")"
+        source integration/images.env
+    fi
+    if [[ $lab_mode == false ]]; then
+        local release clean
+        release=$(cat "$app/.release")
+        [[ $release =~ ^[a-f0-9]{40}$ ]] || fail 'Invalid recovery release identifier.'
+        clean="$state/acceptance/$release.clean"
+        if [[ -f $clean ]]; then unlink "$clean"; fi
+        prepare
+        storage_pressure
+    fi
+    routes
+    render
+    if [[ -f $state/recovery.pending ]]; then unlink "$state/recovery.pending"; fi
+    ctl start "$prefix.target"
+    ready
+    if [[ $lab_mode == false ]]; then ctl enable "$prefix.target"; fi
+    occ config:system:set mdmedia.enrollment --type boolean --value=false >/dev/null
+}
+
+recover_previous() {
+    trap - EXIT
+    [[ -d $old ]] || return 1
+    echo 'Cutover failed. Restoring the previous private deployment.' >&2
+    touch "$state/recovery.pending"
+    stop discard
+    if [[ -d $live ]]; then mv -T "$live" "$tree"; fi
+    mv -T "$old" "$live"
+    sync -f "$data/live"
+    start_recovery
+    echo 'Previous deployment recovered privately. Investigate before publishing.' >&2
+}
+
+activate_tree() (
+    set -e
+    local tree=$1 old
+    [[ $tree == "$data/live/"* && $tree != "$live" ]] || fail 'Invalid activation path.'
+    verify_tree "$tree"
+    if ! cmp -s "$tree/.release" "$app/.release"; then
+        local version
+        version=$(cat "$tree/.release")
+        [[ $lab_mode == false && $version =~ ^[a-f0-9]{40}$ && -e $HOME/releases/$version/.built ]] ||
+            fail 'Stage the matching application release before cutover.'
+    fi
+    old="$data/live/rollback-$(date +%s)-$(openssl rand -hex 4)"
+    [[ ! -e $old ]] || fail 'Rollback destination exists.'
+    printf '%s\n%s\n' "$tree" "$old" > "$state/recovery.pending"
+    if [[ -f $units/$prefix.target ]]; then stop; fi
+    if [[ -f $state/public ]]; then unlink "$state/public"; fi
+    if [[ -f $state/budget/enrollment-open ]]; then unlink "$state/budget/enrollment-open"; fi
+    # Never restore stale device grants or publish a restored registry.
+    if [[ -f $tree/gateway/devices.json ]]; then unlink "$tree/gateway/devices.json"; fi
+    if [[ -e $live ]]; then mv -T "$live" "$old"; fi
+    trap recover_previous EXIT
+    mv -T "$tree" "$live"
+    sync -f "$data/live"
+    start_recovery
+    if [[ ${2:-} == update ]]; then operations/bootstrap nextcloud; fi
+    trap - EXIT
+    echo "Activated private recovery. Previous state retained at $old if present."
+)
+
+migrate_backup() {
+    local destination
+    destination=$(realpath -e -- "$1")
+    [[ -O $destination && $(stat -c %a "$destination") == 700 && ! -e $destination/repository ]] ||
+        fail 'Prepare a private, owner-only directory without a repository.'
+    restic_task check >/dev/null
+    cp -a --reflink=auto "${repository:-$data/repository}" "$destination/repository"
+    repository="$destination/repository"
+    restic_task check >/dev/null
+    printf '%s\n' "$repository" > "$state/backup-location.new"
+    mv "$state/backup-location.new" "$state/backup-location"
+    echo 'Verified replacement backup repository. Original repository retained unchanged.'
+}

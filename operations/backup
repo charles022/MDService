@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-usage() { fail 'Usage: backup REPOSITORY PASSWORD_FILE init|save|check|restore [QUIESCED_SOURCE or SNAPSHOT NEW_DESTINATION]'; }
+usage() { fail 'Usage: backup REPOSITORY PASSWORD_FILE init|save|snapshot|list|retain|check|restore [QUIESCED_SOURCE or SNAPSHOT NEW_DESTINATION]'; }
 (( $# >= 3 )) || usage
 repo=$(realpath -e -- "$1")
 password=$(realpath -e -- "$2")
@@ -23,13 +23,26 @@ case "$action" in
         (( $# == 0 )) || usage
         restic init
         ;;
-    save)
+    save|snapshot)
         (( $# == 1 )) || usage
         source=$(realpath -e -- "$1")
         [[ -d "$source" && "$source" != / && "$source" != "$repo" &&
             "$repo" != "$source/"* && "$source" != "$repo/"* && "$password" != "$source/"* ]] ||
             fail 'Use a consistent backup source separate from the repository and credential.'
-        restic backup --one-file-system -- "$source"
+        if [[ $action == snapshot ]]; then
+            # A stable relative tree also restores on a replacement drive.
+            (cd "$source" && restic backup --quiet --one-file-system -- .)
+        else
+            restic backup --one-file-system -- "$source"
+        fi
+        ;;
+    list)
+        (( $# == 0 )) || usage
+        restic snapshots --json | jq -r '.[] | [.id, .time] | @tsv'
+        ;;
+    retain)
+        (( $# == 0 )) || usage
+        restic forget --quiet --keep-last 2 --keep-daily 7 --keep-weekly 4 --keep-monthly 3 --group-by host --prune
         ;;
     check)
         (( $# == 0 )) || usage
