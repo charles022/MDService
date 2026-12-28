@@ -74,7 +74,7 @@ def nextcloud():
         sender, domain = smtp["sender"].split("@")
         values.update(mail_smtpmode="smtp", mail_smtphost=smtp["host"], mail_smtpport=smtp["port"],
                       mail_smtpauth=True, mail_smtpname=smtp["username"], mail_smtppassword=smtp["password"],
-                      mail_smtpsecure="ssl" if smtp["port"] == 465 else "tls",
+                      mail_smtpsecure="ssl",
                       mail_from_address=sender, mail_domain=domain)
     for key, value in values.items():
         stage = f"configuring {key}"

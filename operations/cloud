@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Private setup, DNS-01 certificate automation and gated DNS-only updates."""
-from email.message import EmailMessage
 import fcntl
 import getpass
+import hashlib
 import ipaddress
 import json
 import os
@@ -136,64 +136,67 @@ def prompt(label):
 
 
 def mail_test(settings):
-    code = secrets.token_hex(5)
-    message = EmailMessage()
-    message["Subject"] = "MoranData service commissioning"
-    message["From"] = settings["sender"]
-    message["To"] = settings["recipient"]
-    message.set_content("Enter the following code only on the local commissioning terminal.\n" + code)
     ctx = ssl.create_default_context()
-    implicit = settings["port"] == 465
-    args = {"context": ctx} if implicit else {}
-    with (smtplib.SMTP_SSL if implicit else smtplib.SMTP)(settings["host"], settings["port"], timeout=30, **args) as smtp:
-        if not implicit:
-            smtp.starttls(context=ctx)
+    # Nextcloud 35 cannot require a successful STARTTLS upgrade. Match its
+    # explicit SSL mode here, including when the provider uses a custom port.
+    with smtplib.SMTP_SSL(settings["host"], settings["port"], timeout=30, context=ctx) as smtp:
         smtp.login(settings["username"], settings["password"])
-        if smtp.send_message(message):
-            raise ValueError
-    if not secrets.compare_digest(code, prompt("Code received at the test recipient").strip()):
-        sys.exit("Email delivery unconfirmed. Retry commissioning.")
 
 
-def setup():
+def setup(replace=None):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         sys.exit("Use a private local terminal.")
     warnings.simplefilter("error", getpass.GetPassWarning)
-    token = read(TOKEN) if TOKEN.exists() else prompt("Cloudflare API token for morandata.com only")
+    token = read(TOKEN) if TOKEN.exists() and replace != "token" else prompt("Cloudflare API token for morandata.com only")
     try:
         route = zone(token)
         changes(token, route, "")
     except (OSError, KeyError, ValueError):
         sys.exit("Cloudflare validation failed. Check connectivity, zone access and token validity.")
     write(TOKEN, token.encode())
-    if not MAIL.exists():
-        smtp = dict(host=prompt("SMTP host"), port=int(prompt("SMTP port, 465 or STARTTLS port")),
+    if replace == "token":
+        return
+    if MAIL.exists() and replace != "mail":
+        mail_test(json.loads(read(MAIL)))
+    else:
+        smtp = dict(host=prompt("SMTP host with implicit TLS"), port=int(prompt("TLS port, usually 465")),
                     username=prompt("SMTP username"), password=prompt("SMTP password"),
                     sender=prompt("Sender address"), recipient=prompt("Operator test recipient"))
-        if not all(re.fullmatch(r"[^\s@,<>]+@[^\s@,<>]+", smtp[k]) for k in ("sender", "recipient")):
+        if not 0 < smtp["port"] <= 65535 or not all(re.fullmatch(r"[^\s@,<>]+@[^\s@,<>]+", smtp[k]) for k in ("sender", "recipient")):
             raise ValueError
         mail_test(smtp)
+        if replace == "mail":
+            release = (HOME / "app/.release").read_text().strip()
+            (HOME / "state/acceptance" / (release + ".mail")).unlink(missing_ok=True)
         write(MAIL, json.dumps(smtp).encode())
+    if replace == "mail":
+        return
     if not KEY.exists():
-        if any(Path("/data/MDService/repository").iterdir()):
+        if (any(Path("/data/MDService/repository").iterdir()) or
+                (HOME / "state/backup-location").exists() or Path("/data/MDService/live/current/.release").exists()):
             sys.exit("Existing repository detected. Recover the original backup credential.")
         write(KEY, secrets.token_hex(32).encode())
-    if not (ROOT / "escrowed").exists():
+    if len(read(KEY)) < 32:
+        sys.exit("Review the existing backup credential before proceeding.")
+    escrow = ROOT / "escrowed"
+    fingerprint = hashlib.sha256(read(KEY).encode()).hexdigest()
+    if not escrow.exists() or read(escrow) != fingerprint:
         with open("/dev/tty", "w") as terminal:
             print("Save the recovery credential in your independent password manager now.", file=terminal)
             print(read(KEY), file=terminal)
         if not secrets.compare_digest(prompt("Paste the saved credential to confirm"), read(KEY)):
             sys.exit("Backup escrow has not been confirmed.")
-        write(ROOT / "escrowed", b"confirmed\n")
+        write(escrow, fingerprint.encode())
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     if HOME != Path("/var/lib/mdservice") or os.getuid() == 0:
         sys.exit("Run through operations/as-service.")
-    tasks = {"setup": setup, "issue": certificate, "renew": certificate, "update": update}
+    tasks = {"setup": setup, "issue": certificate, "renew": certificate, "update": update,
+             "replace-token": lambda: setup("token"), "replace-mail": lambda: setup("mail")}
     if len(sys.argv) != 2 or sys.argv[1] not in tasks:
-        sys.exit("Usage: cloud setup|issue|renew|update")
+        sys.exit("Usage: cloud setup|issue|renew|update|replace-token|replace-mail")
     try:
         with (ROOT / "cloud.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

@@ -25,12 +25,14 @@ accept() {
     [[ $(git rev-parse HEAD) == "$revision" ]] || fail 'Check out the deployed revision before attesting.'
     stack status
     if [[ $phase == private ]]; then
-        service test ! -e state/public
+        service test ! -e /var/lib/mdservice/state/public
         stack check
-        service test -f secrets/escrowed
+        service test -f /var/lib/mdservice/secrets/escrowed
+        service cmp -s .release "/var/lib/mdservice/state/acceptance/$revision.mail" ||
+            fail 'Nextcloud mail delivery has not been verified.'
     else
-        service test -f state/public
-        service cmp -s .release verified/private
+        service test -f /var/lib/mdservice/state/public
+        service cmp -s .release /var/lib/mdservice/verified/private
     fi
     # Reports are written from reviewed production test results. No secrets,
     # customer identifiers or raw test responses belong in these files.
@@ -48,22 +50,26 @@ if (data.get("release") != revision or data.get("environment") != "production" o
         not all(data.get(name) is True for name in checks[phase].split())):
     sys.exit("Incomplete production verification for this release.")
 PY
-    service mkdir -p verified
-    service cp .release "verified/$phase"
+    service mkdir -p /var/lib/mdservice/verified
+    service cp .release "/var/lib/mdservice/verified/$phase"
 }
 case ${1:-} in
     attest-private|attest-public)
         [[ $# == 2 ]] || fail 'Provide the reviewed release-specific production report.'
         accept "${1#attest-}" "$2" ;;
     publish)
-        service cmp -s .release verified/private || fail 'Complete and review private production checks first.'
+        service cmp -s .release /var/lib/mdservice/verified/private || fail 'Complete and review private production checks first.'
         stack status
         firewall
         if ! stack publish || ! service operations/cloud update; then
             stack private
             fail 'Publication failed. Listener returned to loopback. Check DNS before retrying.'
         fi ;;
-    enroll) stack enroll ;;
+    enroll)
+        revision=$(service cat .release)
+        service cmp -s .release "/var/lib/mdservice/state/acceptance/$revision.clean" ||
+            fail 'Complete synthetic account cleanup before enabling invitations.'
+        stack enroll ;;
     private) stack private ;;
     *) fail 'Usage: launch attest-private REPORT | publish | attest-public REPORT | enroll | private' ;;
 esac

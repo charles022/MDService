@@ -26,15 +26,16 @@ revision=$(git rev-parse HEAD)
 [[ $(operations/as-service cat .release) == "$revision" ]] || fail 'An earlier release is active. Use the documented update procedure.'
 operations/as-service operations/cloud setup
 operations/as-service operations/cloud issue
-if ! operations/as-service test -f "state/router-$lan"; then
+if ! operations/as-service test -f "/var/lib/mdservice/state/router-$lan"; then
     printf 'Reserve %s for 7910 (%s, MAC %s) on the router.\n' "$lan" "$device" "$(cat "/sys/class/net/$device/address")"
     printf 'Forward public TCP 443 to %s TCP 8443. Leave TCP 80 and management ports closed.\n' "$lan"
     read -r -p 'Type the reserved LAN address to confirm the router settings. ' confirmed
     [[ $confirmed == "$lan" && $(ip -j -4 route get 1.1.1.1 | jq -er '.[0].prefsrc') == "$lan" ]] ||
         fail 'Reservation unconfirmed or LAN address changed. Rerun commissioning.'
-    operations/as-service mkdir -p state
-    operations/as-service touch "state/router-$lan"
+    operations/as-service mkdir -p /var/lib/mdservice/state
+    operations/as-service touch "/var/lib/mdservice/state/router-$lan"
 fi
 operations/as-service operations/stack setup
+operations/as-service operations/acceptance mail
 echo 'Private stack started. Router forwarding still requires independent off-LAN verification.'
 echo 'Enrollment and public DNS publication remain closed.'
