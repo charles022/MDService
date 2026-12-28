@@ -31,7 +31,7 @@ verify-gpu:
 doctor:
 	./operations/doctor
 
-.PHONY: commission verify-accounts verify-deployment verify-cloud verify-playback verify
+.PHONY: commission verify-accounts verify-deployment verify-cloud verify-playback verify-selinux verify-provision verify
 
 commission:
 	./operations/commission
@@ -44,8 +44,16 @@ verify-deployment:
 
 verify-cloud:
 	./integration/cloud
+	./integration/gates
+	./integration/acme
 
 verify-playback:
 	./integration/playback
 
-verify: test verify-cloud verify-accounts verify-playback integration verify-backup verify-deployment
+verify-selinux:
+	./integration/selinux
+
+verify-provision:
+	./integration/provision
+
+verify: test verify-selinux verify-provision verify-cloud verify-accounts verify-playback integration verify-backup verify-deployment

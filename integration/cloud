@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Exercise the update planner and certificate handoff without an external account."""
+import io
 import json
 import os
 from pathlib import Path
 import runpy
 import secrets
+import smtplib
+import sys
 import subprocess
 import tempfile
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 os.chdir(Path(__file__).resolve().parent.parent)
 cloud = runpy.run_path("operations/cloud")
@@ -79,3 +82,25 @@ with tempfile.TemporaryDirectory() as temp:
         assert first != (root / "tls/cert.pem").read_bytes()
         assert (root / "tls/key.pem").stat().st_mode & 0o077 == 0
 print("Offline DNS creation, conflict refusal, update, pinned Lego options and simulated certificate rotation passed.")
+
+# A changed key invalidates a previous confirmation. Never display a credential
+# during the test, including on assertion failure.
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    key, mail, token_file = root / "backup.key", root / "smtp.json", root / "cloudflare.token"
+    write(key, secrets.token_hex(32).encode())
+    write(token_file, secrets.token_hex().encode())
+    write(root / "escrowed", secrets.token_hex().encode())
+    write(mail, json.dumps(dict(host=secrets.token_hex() + ".test", port=465, username=secrets.token_hex(),
+                                password=secrets.token_hex())).encode())
+    terminal = io.StringIO()
+    with patch.dict(scope, HOME=root, ROOT=root, MAIL=mail, TOKEN=token_file, KEY=key,
+                    zone=lambda value: "", changes=lambda *a: [], prompt=lambda label: cloud["read"](key),
+                    open=lambda *args: terminal), patch.object(sys.stdin, "isatty", return_value=True), \
+            patch.object(sys.stdout, "isatty", return_value=True), patch.object(smtplib, "SMTP_SSL", MagicMock()) as smtp:
+        cloud["setup"]()
+        assert terminal.closed
+        cloud["setup"]()
+        assert smtp.call_count == 2
+print("Recommissioning validated saved SMTP settings and required escrow for a changed key.")

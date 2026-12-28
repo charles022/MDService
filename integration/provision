@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Exercise private production acceptance with closed enrollment and real TOTP.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+export MDS_LAB_PREFIX="mdservice-lab-$(openssl rand -hex 5)"
+export MDS_LAB_DIR=$(mktemp -d /var/tmp/mdservice-acceptance-XXXXXXXX)
+export MDS_LAB_PORT=${MDS_LAB_PORT:-22443}
+export MDS_NC=$MDS_LAB_PREFIX-nextcloud MDS_REQUIRE_2FA=1
+source operations/lab
+stage=installation
+cleanup() {
+    local status=$?
+    if ((status)); then echo "Acceptance verification failed during $stage." >&2; fi
+    lab_cleanup
+    podman unshare find "$MDS_LAB_DIR" -depth -delete
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+first=check-$(openssl rand -hex 10)
+second=check-$(openssl rand -hex 10)
+export MDS_LAB_HOUSES="$first,$second"
+git rev-parse HEAD > "$app/.release"
+lab_start "$first" "$second"
+stage=bootstrap
+operations/bootstrap nextcloud
+for id in "$first" "$second"; do
+    podman exec "$prefix-manager" mdmanager -socket /control/control.sock create "$id" >/dev/null
+    operations/accounts create "$id" "https://$id.media.$domain" 1073741824 2 2
+    operations/bootstrap jellyfin "$id"
+    touch "$live/ready/$id"
+done
+stage=watchers
+mkdir -p "$app/operations"
+cp operations/media "$app/operations/"
+render
+for id in "$first" "$second"; do ctl start "$prefix-media-$id.service"; done
+stage=seed
+operations/acceptance seed
+stage=probe
+operations/probe
+stage=cleanup
+operations/acceptance cleanup
+echo 'Private synthetic acceptance passed with TOTP and closed enrollment.'

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# This is always a private check. No local result attests to off-LAN access.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+source integration/images.env
+if [[ $(id -un) == mdservice && $HOME == /var/lib/mdservice ]]; then
+    prefix=mdservice
+    domain=morandata.com
+    base=$HOME
+    release=$(cat .release)
+    cmp -s .release /data/MDService/live/current/.release
+elif [[ ${MDS_LAB_PREFIX:-} =~ ^mdservice-lab-[0-9a-f]{10}$ && ${MDS_LAB_DIR:-} == /var/tmp/mdservice-acceptance-???????? ]]; then
+    prefix=$MDS_LAB_PREFIX
+    domain=mdservice.test
+    base=$MDS_LAB_DIR
+    release=$(cat "$base/.release")
+else
+    echo 'Use operations/as-service operations/probe after seeding synthetic accounts.' >&2
+    exit 1
+fi
+[[ $release =~ ^[a-f0-9]{40}$ && ! -e $base/state/public && ! -e $base/state/budget/enrollment-open ]]
+record=$base/state/acceptance/$release.json
+[[ -f $record && -O $record && ! -L $record && $(stat -c %a "$record") == 600 ]]
+jq -e --arg revision "$release" '.release==$revision and (.households|length)==2 and
+    all(.households[]; .provisioned and (.id|test("^check-[0-9a-f]{20}$")))' "$record" >/dev/null
+work=$(mktemp -d)
+trap 'find "$work" -depth -delete' EXIT
+podman run --rm -e "PLAYWRIGHT_VERSION=$PLAYWRIGHT_VERSION" -v "$work:/probe:z" -w /probe \
+    "$PLAYWRIGHT_IMAGE" bash -ec 'npm install --no-save --ignore-scripts --no-update-notifier --loglevel error "playwright@$PLAYWRIGHT_VERSION" >/dev/null'
+cp integration/{browser,accounts,probe}.cjs "$work/"
+podman run --rm --network none -v "$work:/probe:z" --entrypoint /usr/lib/jellyfin-ffmpeg/ffmpeg \
+    "$JELLYFIN_IMAGE" -hide_banner -loglevel error -f lavfi -i testsrc2=size=640x360:rate=24 \
+    -t 12 -c:v libx264 -preset ultrafast -movflags +faststart /probe/movie.mp4
+probe() {
+    podman run --rm --network "$prefix-files" -v "$work:/probe:ro,z" -w /probe \
+        -v "$record:/identities.json:ro,z" -e "DOMAIN=$domain" "$PLAYWRIGHT_IMAGE" node probe.cjs "$1"
+}
+probe upload
+while read -r id; do
+    deadline=$((SECONDS + 240))
+    until podman exec "$prefix-manager" mdmanager -socket /control/control.sock status "$id" |
+        jq -e '.revision==.published and (.members|length)>0 and (.outstanding|length)==0' >/dev/null; do
+        if ((SECONDS > deadline)); then echo 'Private index did not become ready.' >&2; exit 1; fi
+        sleep 1
+    done
+done < <(jq -r '.households[].id' "$record")
+probe playback

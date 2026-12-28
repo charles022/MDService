@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Simulate only the release checks. No privileged actions or network access.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+sandbox=$(mktemp -d)
+trap 'find "$sandbox" -depth -delete' EXIT
+mkdir "$sandbox/operations"
+cp operations/launch "$sandbox/operations/"
+git rev-parse HEAD > "$sandbox/.release"
+cd "$sandbox"
+cat >git <<'CHECK'
+#!/bin/bash
+[[ $1 == rev-parse && $2 == HEAD ]] && cat .release
+CHECK
+cat >sudo <<'CHECK'
+#!/bin/bash
+touch unexpected
+exit 1
+CHECK
+cat >operations/as-service <<'CHECK'
+#!/bin/bash
+set -eu
+case "$1" in
+    cat) cat .release ;;
+    operations/stack)
+        case "$2" in
+            status|check) exit 0 ;;
+            *) touch unexpected; exit 1 ;;
+        esac ;;
+    test) test "${@:2:1}" != -f || [[ $3 != */state/public || -f public ]] ;;
+    cmp)
+        case "$4" in
+            */private) cmp -s private .release ;;
+            *.mail) exit 0 ;;
+            *) exit 1 ;;
+        esac ;;
+    mkdir) exit 0 ;;
+    cp) cp .release "${3##*/}" ;;
+    *) touch unexpected; exit 1 ;;
+esac
+CHECK
+chmod +x git sudo operations/as-service
+export PATH="$PWD:$PATH"
+deny() {
+    if operations/launch "$@" >/dev/null 2>&1; then echo 'Unexpected launch authorization.' >&2; exit 1; fi
+    [[ ! -e unexpected ]]
+}
+deny publish
+deny enroll
+python3 - <<'PY'
+import json
+from pathlib import Path
+checks = dict.fromkeys('provisioning isolation permissions playback accounts restart storage selinux nvenc smtp backup restore rollback renewal'.split(), True)
+checks.update(release=Path('.release').read_text().strip(), environment='production')
+for name, override in [('complete', {}), ('missing', dict(recovery=False, restore=False)),
+                       ('disposable', dict(environment='disposable')), ('stale', dict(release=''))]:
+    Path(name).write_text(json.dumps(dict(checks, **override)))
+PY
+for report in missing disposable stale; do
+    deny attest-private "$report"
+    [[ ! -e private ]]
+done
+operations/launch attest-private complete
+cmp -s private .release
+deny attest-public complete
+deny enroll
+echo 'Unverified publication, enrollment, failed recovery, stale releases and disposable attestations blocked.'

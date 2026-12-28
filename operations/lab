@@ -20,7 +20,7 @@ export FILES_ORIGIN=https://$files
 
 lab_cleanup() {
     local unit
-    stop >/dev/null 2>&1 || true
+    if [[ -e $units/$prefix.target ]]; then (stop discard) >/dev/null 2>&1 || true; fi
     for unit in "$quad/$prefix-"*.network; do
         [[ -e $unit ]] || continue
         local name=${unit##*/}
@@ -37,6 +37,7 @@ lab_cleanup() {
 
 lab_start() {
     local id
+    [[ -z $(ss -ltnH "sport = :$port") ]] || fail "Lab TCP $port is occupied. Choose a free MDS_LAB_PORT."
     if [[ ! -d $app/assets/mdmedia ]]; then operations/assets "$app/assets"; fi
     if [[ ! -x $app/bin/mdgateway ]]; then
         mkdir -p "$app/bin"

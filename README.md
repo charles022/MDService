@@ -1,30 +1,59 @@
 # MDService
 
-MDService integrates Nextcloud Files with a private Jellyfin media library. The current checkout is an integration-stage build for 7910. Its disposable Podman lab publishes HTTPS on loopback and uses generated test accounts and media on an internal network.
+MoranData Files runs Nextcloud 35 with the Media app. Each household has a private Jellyfin 12.4 server. Nextcloud owns identity, files, explicit sharing and the storage pool. Jellyfin reads authorized hard links and keeps per-member libraries, artwork and viewing history. PostgreSQL, Redis, application plugins, Go, browser, backup and certificate tooling are pinned in the repository.
 
-## Run the checks
+**Launch is gated.** See [the plan](PLAN.md) and [verification record](VERIFICATION.md) before commissioning. A successful build or disposable run does not open ingress or invitations.
 
-Run the following on Fedora with rootless Podman, an enforcing SELinux policy, and access to the pinned public images and application releases.
+## Verify locally
 
-| Command | Checks |
-| --- | --- |
-| `make test` | Go race tests for the durable reconciliation barrier, permission-filtered hard links and active proxy cancellation |
-| `make integration` | Nextcloud and Jellyfin provisioning, Files sharing policy, browser OIDC and playback, Quick Connect, browser logout and stream revocation |
-| `make verify-backup` | Encrypted Restic backup, full repository check and verified restore with hard links preserved |
-| `make verify-gpu` | 4K HEVC MKV encode and H.264 transcode with the pinned Jellyfin FFmpeg in a fresh CDI test container |
-| `make doctor` | Rootless runtime, SELinux, storage, port and GPU status |
-| `make build` | Build the Go manager and HTTPS gateway in `bin/` |
+Run on Fedora with rootless Podman, user systemd and enforcing SELinux. The tests use generated identities and media. The deployment test needs a reflink-capable filesystem. Keep real customer records and credentials out of lab runs.
 
-`MDS_LAB_PORT` selects another loopback port. `MDS_CAPTURE=1` exports masked Chromium screenshots to `.artifacts/`. The lab removes its containers, named volumes, credentials and generated files on exit.
+| Command | Scope |
+|---|---|
+| `make doctor` and `operations/commission --check` | Read-only host and installer prerequisites |
+| `make build` and `make test` | Pinned Go binaries and race tests |
+| `make verify-selinux` | Link policy in an isolated Fedora policy store and check kernel resource denials |
+| `make verify-provision` | Private synthetic acceptance with production TOTP and enrollment closed |
+| `make verify-accounts` | Local SMTP capture, enrollment, TOTP, recovery, household access, quota and suspension |
+| `make integration` | Two real Jellyfin servers, private networks, sharing, reconciliation, OIDC, Playwright, pairing and revocation |
+| `make verify-playback` | 4K HEVC, audio selection, remux, seek and CPU decode/transcode with Jellyfin FFmpeg |
+| `make verify-cloud` | Offline DNS planning, conflict refusal, pinned Lego DNS-01 issuance, renewal and outage recovery against a private Pebble CA |
+| `make verify-backup` and `make verify-deployment` | Restic, Quadlets, pressure, application recovery, migration and rollback |
+| `make verify` | Aggregate disposable suite |
+| `make verify-gpu` | CDI and NVIDIA 4K transcode probe, separate from the CPU suite |
 
-The GPU check generates a disposable CDI specification from the installed `fedora_init` toolkit. `MDS_GPU_CTK` selects another installed copy. The default check uses the normal container SELinux label. `MDS_GPU_LABEL=type:spc_t make verify-gpu` is a synthetic diagnostic under the maintained GPU workload label. Customer containers require a validated, confined SELinux policy before launch.
+Set `MDS_CAPTURE=1` for masked Playwright captures in the ignored `.artifacts/` directory. Set `MDS_LAB_PORT` for a free loopback port. The lab removes the disposable stack on exit. Use a separate port for each concurrent run.
 
-## Reconciliation and recovery
+## Commission 7910
 
-The infrastructure manager exposes a Unix socket inside a private runtime directory. `mdmanager` creates a household journal, displays its status and projects a trusted media manifest under a specific revision. The Nextcloud share-deletion listener uses a separate, restricted socket to invalidate the revision before the share is removed. Media stays closed during outstanding operations, while the projection or index is stale, after control service restart and when control authorization is unavailable. Publishing a revision belongs to a trusted reconciler after it has checked the complete media view and Jellyfin index against Nextcloud permissions.
+Run `make commission` from the clean, reviewed release on the host. Use a private local terminal with recording disabled. The installer creates the locked service account, stages the release under `/var/lib/mdservice`, installs the confined SELinux module and prepares `/data/MDService`. It uses the maintained NVIDIA CDI integration and leaves the company deployment and drivers alone. Dependencies and recovery are also available through `~/code/fedora_init/post-install-interactive/mdservice`.
 
-`operations/backup REPOSITORY PASSWORD_FILE save QUIESCED_SOURCE` saves a consistent, staged source. Create the repository and run `init` once. Keep the 0600 credential outside both the source and the repository. Use `check` to read and verify all encrypted data. `restore SNAPSHOT NEW_DESTINATION` verifies the restored data in a new directory. Production recovery still requires application-consistent PostgreSQL and filesystem snapshots, a full restore exercise and an independent copy of the encryption credential.
+Supply a dedicated [Cloudflare token](https://go-acme.github.io/lego/dns/cloudflare/) limited to Zone Read and DNS Edit on morandata.com. Enter dedicated implicit-TLS SMTP credentials (normally port 465), sender and operator test address. The command verifies delivery by a code, generates a Restic key and requires an independent password-manager copy. Never put secrets in the repository, command arguments, diagnostics or chat. The setup uses Let's Encrypt DNS-01 for files.morandata.com and *.media.morandata.com. It does not publish address records.
 
-## Launch requirements
+Reserve the displayed address for 7910 on the router and forward public TCP 443 to TCP 8443 at that address. The private gateway binds to loopback. Router settings require later off-LAN confirmation. Rerun commissioning after an interruption. To correct saved credentials, use `operations/as-service operations/cloud replace-token` or `operations/as-service operations/cloud replace-mail` from a private terminal and rerun commissioning. Each replacement is tested before saving. Do not run commissioning against a public deployment as a routine restart.
 
-Customer enrollment and public traffic remain closed. The production work includes invitation and device administration, complete Nextcloud event ingestion, automated projection and Jellyfin indexing, per-household provisioning and limits, device recovery across gateway restarts, isolated Quadlets, DNS and certificate automation, production backup scheduling and the full recovery drill. Public launch also requires scoped Cloudflare and SMTP credentials on 7910, router forwarding and external HTTPS checks. The integration gateway is intended for local use and holds its session bindings in memory.
+The service UID owns secrets under `~/secrets`, its immutable release selection at `~/app`, and its runtime units. Recovery-key escrow is independent of the same-SSD encrypted repository. Live data and local rollback trees are unencrypted. Physical loss of this SSD can still destroy all local copies.
+
+## Operate
+
+Run commands from the checkout. The wrapper switches to the service UID in its active release. Replace uppercase arguments locally.
+
+```sh
+operations/as-service operations/stack status
+operations/as-service operations/stack start
+operations/as-service operations/stack stop
+operations/as-service operations/stack household ID BYTES MEMBERS STREAMS
+operations/as-service operations/accounts owner ID EMAIL
+operations/as-service operations/stack backup
+operations/as-service operations/stack check
+operations/as-service operations/stack snapshots
+operations/as-service systemctl --user list-timers 'mdservice-*'
+```
+
+Choose a stable lowercase DNS label for ID. Provision a household before inviting the first owner. [Account operations](operations/accounts.md) covers two-factor enrollment, device management, suspension, removal and pooled storage. [Media operations](operations/media.md) covers library selections, authorization, events and stalled scans. [Recovery](operations/RECOVERY.md) covers rollback, storage migration, updates and rebuilding.
+
+Monitor the user units for failed jobs. Inspect only redacted diagnostics. A stopped gateway or stale journal denies protected playback. Missing backup headroom closes write admission. The backup timer quiesces the services for a cold reflink copy and restarts them before the encrypted save and integrity check.
+
+## Launch from verified production evidence
+
+Use [the launch runbook](operations/LAUNCH.md). The private and external gates are release-specific. Keep enrollment closed until both production reports have been reviewed. Return to loopback with `operations/launch private`.
