@@ -15,6 +15,7 @@ import (
 // ControlHandler is mounted only on the private operator Unix socket.
 func ControlHandler(journal *Journal) http.Handler {
 	mux := http.NewServeMux()
+	addStatusRoute(mux, journal)
 	mux.HandleFunc("GET /households/{id}", func(w http.ResponseWriter, r *http.Request) {
 		household, err := journal.Status(r.PathValue("id"))
 		writeControl(w, household, err)
@@ -23,6 +24,9 @@ func ControlHandler(journal *Journal) http.Handler {
 		writeControl(w, struct{}{}, journal.Create(r.PathValue("id")))
 	})
 	addEventRoutes(mux, journal)
+	mux.HandleFunc("POST /households/{id}/expire", func(w http.ResponseWriter, r *http.Request) {
+		writeControl(w, struct{}{}, journal.Expire(r.PathValue("id")))
+	})
 	mux.HandleFunc("POST /households/{id}/publish", func(w http.ResponseWriter, r *http.Request) {
 		var change struct{ Revision uint64 }
 		if !readControl(w, r, &change) {
@@ -30,7 +34,32 @@ func ControlHandler(journal *Journal) http.Handler {
 		}
 		writeControl(w, struct{}{}, journal.Publish(r.PathValue("id"), change.Revision))
 	})
+	mux.HandleFunc("POST /households/{id}/stage", func(w http.ResponseWriter, r *http.Request) {
+		var change struct {
+			Revision uint64
+			Members  map[string]Member
+		}
+		if !readControl(w, r, &change) {
+			return
+		}
+		writeControl(w, struct{}{}, journal.Stage(r.PathValue("id"), change.Revision, change.Members))
+	})
 	return mux
+}
+
+// StatusHandler is only mounted on the gateway socket. It cannot return
+// operation IDs, alter the journal or publish a view.
+func StatusHandler(journal *Journal) http.Handler {
+	mux := http.NewServeMux()
+	addStatusRoute(mux, journal)
+	return mux
+}
+
+func addStatusRoute(mux *http.ServeMux, journal *Journal) {
+	mux.HandleFunc("GET /households/{id}/members/{uid}", func(w http.ResponseWriter, r *http.Request) {
+		household, err := journal.Status(r.PathValue("id"))
+		writeControl(w, household.Authorized(r.PathValue("uid")), err)
+	})
 }
 
 // EventHandler is mounted on a separate socket for Nextcloud. It cannot mark
@@ -43,7 +72,14 @@ func EventHandler(journal *Journal) http.Handler {
 
 func addEventRoutes(mux *http.ServeMux, journal *Journal) {
 	mux.HandleFunc("POST /households/{id}/begin", func(w http.ResponseWriter, r *http.Request) {
-		operation, err := journal.Begin(r.PathValue("id"))
+		var change struct {
+			Members []string
+			Source  string
+		}
+		if r.ContentLength != 0 && !readControl(w, r, &change) {
+			return
+		}
+		operation, err := journal.Start(r.PathValue("id"), change.Members, change.Source)
 		writeControl(w, map[string]string{"operation": operation}, err)
 	})
 	mux.HandleFunc("POST /households/{id}/end", func(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +92,7 @@ func addEventRoutes(mux *http.ServeMux, journal *Journal) {
 }
 
 func readControl(w http.ResponseWriter, r *http.Request, payload any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(payload); err != nil || decoder.Decode(new(any)) != io.EOF {
 		http.Error(w, "Invalid control request", http.StatusBadRequest)
@@ -90,11 +126,11 @@ func Client(socket string) *http.Client {
 	}
 }
 
-func CheckRevision(ctx context.Context, client *http.Client, id string) (uint64, error) {
-	if !validID.MatchString(id) {
+func CheckRevision(ctx context.Context, client *http.Client, id, member string) (uint64, error) {
+	if !validID.MatchString(id) || !validID.MatchString(member) {
 		return 0, errors.New("invalid household")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://manager/households/"+id, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://manager/households/"+id+"/members/"+member, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -106,14 +142,14 @@ func CheckRevision(ctx context.Context, client *http.Client, id string) (uint64,
 	if response.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("control service HTTP %d", response.StatusCode)
 	}
-	var household Household
-	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&household); err != nil {
+	var epoch uint64
+	if err := json.NewDecoder(io.LimitReader(response.Body, 64)).Decode(&epoch); err != nil {
 		return 0, err
 	}
-	if !household.Ready() {
-		return 0, errors.New("household media is being reconciled")
+	if epoch == 0 {
+		return 0, errors.New("member library is unavailable")
 	}
-	return household.Revision, nil
+	return epoch, nil
 }
 
 func ControlRequest(client *http.Client, method, path, body string) ([]byte, error) {

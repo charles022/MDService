@@ -1,0 +1,105 @@
+# Sourced by integration/run inside an isolated deployment with generated accounts.
+stage=projection
+status_media() {
+    podman exec "$manager" mdmanager -socket /control/control.sock status "$1"
+}
+reindex() {
+    operations/media "$1" "$nextcloud" "$manager"
+}
+verify_projection() {
+    podman exec "$manager" sh -ec '
+        root=/live/projection/alpha/mount/library
+        source=/live/originals/$1/files/Movies/$3
+        owner=$root/$1/Movies/$3
+        peer=$root/$2/Personal\ Videos/Shared/$3
+        test "$owner.mp4" -ef "$source.mp4"
+        test "$owner.en.srt" -ef "$source.en.srt"
+        test "$peer.mp4" -ef "$source.mp4"
+        test ! -e "$peer.en.srt"
+        test "$(find "$root" -type f ! -name .online | wc -l)" -eq 4
+    ' -- "$username" "$roommate" "$clip"
+}
+verify_projection
+podman exec "$prefix-jellyfin-alpha" sh -ec 'test ! -e /live/originals && ! touch /media/write-test 2>/dev/null'
+echo 'Authorized hard links, independent subtitle permissions and read-only household mounts verified.'
+
+stage=media-folders
+series="Series-$(openssl rand -hex 6)"
+song="Track-$(openssl rand -hex 6)"
+folder="Folder-$(openssl rand -hex 6)"
+ffmpeg -y -f lavfi -i anullsrc -t 2 /out/audio.flac
+dav "$username" "$password" TV%20Shows -X MKCOL
+dav "$username" "$password" "TV%20Shows/$series" -X MKCOL
+dav "$username" "$password" "TV%20Shows/$series/$series.S01E01.mp4" --upload-file "$lab/generated/source.mp4"
+dav "$username" "$password" Music -X MKCOL
+dav "$username" "$password" "Music/$song.flac" --upload-file "$lab/generated/audio.flac"
+dav "$username" "$password" "$folder" -X MKCOL
+dav "$username" "$password" "$folder/$song.mp4" --upload-file "$lab/generated/source.mp4"
+folder_share=$(as_member -H 'OCS-APIRequest: true' --data-urlencode "path=/$folder" --data shareType=0 \
+    --data-urlencode "shareWith=$roommate" "$sharing/shares?format=json" | jq -er '.ocs.data.id')
+reindex alpha
+podman exec "$manager" sh -ec '
+    root=/live/projection/alpha/mount/library
+    test -f "$root/$1/TV Shows/$3/$3.S01E01.mp4"
+    test -f "$root/$1/Music/$4.flac"
+    test ! -e "$root/$1/Personal Videos/$5/$4.mp4"
+    test -f "$root/$2/Personal Videos/Shared/$5/$4.mp4"
+' -- "$username" "$roommate" "$series" "$song" "$folder"
+
+stage=share-revocation
+epoch=$(status_media alpha | jq -er --arg uid "$username" '.members[$uid].epoch')
+as_member -X DELETE -H 'OCS-APIRequest: true' "$sharing/shares/$folder_share?format=json" --output /dev/null
+status_media alpha | jq -e --arg uid "$username" --arg peer "$roommate" --argjson epoch "$epoch" \
+    '.dirty[$peer] and (.dirty[$uid]|not) and .members[$uid].epoch == $epoch and (.closed|not)' >/dev/null
+reindex alpha
+status_media alpha | jq -e --arg uid "$username" --argjson epoch "$epoch" \
+    '.revision == .published and .members[$uid].epoch == $epoch' >/dev/null
+podman exec "$manager" test ! -e "/live/projection/alpha/mount/library/$roommate/Personal Videos/Shared/$folder/$song.mp4"
+echo 'Music, TV, folder sharing, share revocation and unrelated member epochs verified.'
+
+stage=on-demand
+file_id=$(as_member -X PROPFIND -H 'Depth: 0' -H 'Content-Type: application/xml' \
+    --data '<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:fileid/></d:prop></d:propfind>' \
+    "$FILES_ORIGIN/remote.php/dav/files/$username/$folder/$song.mp4" | python3 -c \
+    'import sys, xml.etree.ElementTree as ET; print(int(ET.parse(sys.stdin).findtext(".//{http://owncloud.org/ns}fileid")))')
+as_member -X POST -H 'OCS-APIRequest: true' "$FILES_ORIGIN/index.php/apps/mdmedia/play/$file_id" --output /dev/null
+reindex alpha
+podman exec "$manager" test -f "/live/projection/alpha/mount/library/$username/Personal Videos/$folder/$song.mp4"
+for path in TV%20Shows Music "$folder"; do
+    dav "$username" "$password" "$path" -X DELETE
+done
+reindex alpha
+verify_projection
+echo 'On-demand playback indexing and folder deletion verified.'
+stage=photo-indexing
+camera="Camera-$(openssl rand -hex 6)"
+ffmpeg -y -f lavfi -i testsrc2=size=320x180 -frames:v 1 -update 1 /out/still.jpg
+for path in Camera%20Uploads Pictures Personal%20Videos; do
+    dav "$username" "$password" "$path" -X MKCOL
+done
+dav "$username" "$password" "Pictures/$camera.jpg" --upload-file "$lab/generated/still.jpg"
+dav "$username" "$password" "Camera%20Uploads/$camera.jpg" --upload-file "$lab/generated/still.jpg"
+dav "$username" "$password" "Personal%20Videos/$camera.mp4" --upload-file "$lab/generated/source.mp4"
+dav "$username" "$password" "Pictures/$camera.mp4" --upload-file "$lab/generated/sidecar.srt"
+operations/media alpha "$nextcloud" "$manager"
+podman exec "$manager" sh -ec '
+    root=/live/projection/alpha/mount/library/$1
+    test -f "$root/Pictures/$2.jpg"
+    test -f "$root/Pictures/Camera Uploads/$2.jpg"
+    test -f "$root/Personal Videos/$2.mp4"
+    test ! -e "$root/Personal Videos/Pictures/$2.mp4"
+' -- "$username" "$camera"
+for path in Camera%20Uploads Pictures Personal%20Videos; do
+    dav "$username" "$password" "$path" -X DELETE
+done
+operations/media alpha "$nextcloud" "$manager"
+echo 'Pictures, camera uploads, personal videos and renamed non-media rejection verified.'
+verify_projection
+stage=media-control-isolation
+podman exec "$prefix-gateway" sh -ec '
+    test ! -e /control/control.sock
+    test -S /status/status.sock
+    test "$(curl --silent --unix-socket /status/status.sock -X POST --output /dev/null \
+        --write-out "%{http_code}" http://localhost/households/alpha/begin)" = 404
+'
+echo 'Gateway can read member status but cannot mutate the journal.'

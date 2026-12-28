@@ -10,7 +10,16 @@ registerFileAction({
 	enabled: ({ nodes }) => nodes.length === 1 && !!nodes[0].fileid &&
 		/^(audio|image|video)\//.test(nodes[0].mime ?? ''),
 	async exec({ nodes }) {
-		window.location.assign(generateUrl('/apps/mdmedia/play/{fileId}', { fileId: nodes[0].fileid }))
+		const form = document.createElement('form')
+		form.method = 'POST'
+		form.action = generateUrl('/apps/mdmedia/play/{fileId}', { fileId: nodes[0].fileid })
+		const token = document.createElement('input')
+		token.type = 'hidden'
+		token.name = 'requesttoken'
+		token.value = document.head.dataset.requesttoken ?? ''
+		form.append(token)
+		document.body.append(form)
+		form.submit()
 		return null
 	},
 })

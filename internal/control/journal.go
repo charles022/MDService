@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sync"
+	"time"
 )
 
 var (
@@ -20,14 +22,46 @@ var (
 	validID     = regexp.MustCompile(`^[a-z][a-z0-9-]{1,63}$`)
 )
 
+// Each session pins a member epoch. A change invalidates consumers of the
+// affected source without interrupting a different member's library.
+type Member struct {
+	Epoch   uint64   `json:"epoch"`
+	Expires int64    `json:"expires,omitempty"`
+	Sources []string `json:"sources,omitempty"`
+}
+
 type Household struct {
-	Revision    uint64          `json:"revision"`
-	Published   uint64          `json:"published"`
-	Outstanding map[string]bool `json:"outstanding,omitempty"`
+	Pending     map[string]Member `json:"pending,omitempty"`
+	Members     map[string]Member `json:"members"`
+	Dirty       map[string]bool   `json:"dirty,omitempty"`
+	Closed      bool              `json:"closed,omitempty"`
+	Revision    uint64            `json:"revision"`
+	Published   uint64            `json:"published"`
+	Outstanding map[string]bool   `json:"outstanding,omitempty"`
 }
 
 func (h Household) Ready() bool {
-	return h.Revision != 0 && h.Revision == h.Published && len(h.Outstanding) == 0
+	if h.Revision == 0 || h.Revision != h.Published || h.Closed || len(h.Outstanding) != 0 {
+		return false
+	}
+	for id := range h.Members {
+		if h.Authorized(id) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Authorized returns zero when the member does not have an authoritative view.
+func (h Household) Authorized(id string) uint64 {
+	if h.Closed || h.Dirty[id] {
+		return 0
+	}
+	member, ok := h.Members[id]
+	if !ok || member.Expires != 0 && member.Expires <= time.Now().Unix() {
+		return 0
+	}
+	return member.Epoch
 }
 
 // Journal has one writer process. Inputs and completed state survive service restarts.
@@ -52,7 +86,9 @@ func (j *Journal) RequireRecovery() error {
 	}
 	changed := false
 	for id, household := range households {
-		if household.Ready() {
+		if !household.Closed || household.Pending != nil {
+			household.Pending = nil
+			household.Closed = true
 			household.Revision++
 			households[id] = household
 			changed = true
@@ -132,12 +168,24 @@ func (j *Journal) Create(id string) error {
 		if exists {
 			return old, nil
 		}
-		return Household{Revision: 1}, nil
+		return Household{Revision: 1, Closed: true}, nil
 	})
 }
 
 // Begin must finish before a permission-sensitive mutation is allowed to proceed.
 func (j *Journal) Begin(id string) (string, error) {
+	return j.Start(id, nil, "")
+}
+
+func (j *Journal) Start(id string, members []string, source string) (string, error) {
+	for _, member := range members {
+		if !validID.MatchString(member) {
+			return "", errors.New("invalid affected member")
+		}
+	}
+	if source != "" && !validID.MatchString(source) {
+		return "", errors.New("invalid media source")
+	}
 	var raw [24]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
@@ -151,6 +199,24 @@ func (j *Journal) Begin(id string) (string, error) {
 			h.Outstanding = make(map[string]bool)
 		}
 		h.Revision++
+		h.Pending = nil
+		if h.Dirty == nil {
+			h.Dirty = make(map[string]bool)
+		}
+		if source != "" {
+			members = append(members, source)
+			for uid, member := range h.Members {
+				if slices.Contains(member.Sources, source) {
+					members = append(members, uid)
+				}
+			}
+		}
+		if len(members) == 0 || h.Members == nil {
+			h.Closed = true
+		}
+		for _, member := range members {
+			h.Dirty[member] = true
+		}
 		h.Outstanding[operation] = true
 		return h, nil
 	})
@@ -175,7 +241,49 @@ func (j *Journal) End(id, operation string) error {
 	})
 }
 
+// Stage retains verified metadata until Nextcloud durably imports all item
+// lookups. A failed import or interrupted pipe never reopens media access.
+func (j *Journal) Stage(id string, revision uint64, members map[string]Member) error {
+	return j.change(id, func(h Household, exists bool) (Household, error) {
+		if !exists {
+			return Household{}, ErrMissing
+		}
+		if members == nil || revision != h.Revision || revision == h.Published || len(h.Outstanding) != 0 {
+			return Household{}, ErrConflict
+		}
+		h.Pending = members
+		return h, nil
+	})
+}
+
+func (j *Journal) Expire(id string) error {
+	return j.change(id, func(h Household, exists bool) (Household, error) {
+		if !exists {
+			return Household{}, ErrMissing
+		}
+		if h.Revision != h.Published {
+			return h, nil
+		}
+		for uid, member := range h.Members {
+			if member.Expires != 0 && member.Expires <= time.Now().Unix() {
+				if h.Dirty == nil {
+					h.Dirty = make(map[string]bool)
+				}
+				h.Dirty[uid] = true
+			}
+		}
+		if len(h.Dirty) > 0 || h.Members == nil {
+			h.Revision++
+		}
+		return h, nil
+	})
+}
+
 func (j *Journal) Publish(id string, revision uint64) error {
+	return j.PublishView(id, revision, nil)
+}
+
+func (j *Journal) PublishView(id string, revision uint64, members map[string]Member) error {
 	return j.change(id, func(h Household, exists bool) (Household, error) {
 		if !exists {
 			return Household{}, ErrMissing
@@ -183,6 +291,26 @@ func (j *Journal) Publish(id string, revision uint64) error {
 		if h.Revision != revision || len(h.Outstanding) != 0 {
 			return Household{}, ErrConflict
 		}
+		if members == nil {
+			members = h.Pending
+		}
+		if h.Members != nil && members == nil {
+			return Household{}, ErrConflict
+		}
+		for id, member := range members {
+			if !validID.MatchString(id) || member.Expires != 0 && member.Expires <= time.Now().Unix() {
+				return Household{}, ErrConflict
+			}
+			member.Epoch = h.Members[id].Epoch
+			if member.Epoch == 0 || h.Closed || h.Dirty[id] || h.Authorized(id) == 0 {
+				member.Epoch = revision
+			}
+			members[id] = member
+		}
+		h.Pending = nil
+		h.Members = members
+		h.Closed = false
+		h.Dirty = nil
 		h.Published = revision
 		return h, nil
 	})

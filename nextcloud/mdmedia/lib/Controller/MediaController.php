@@ -24,6 +24,7 @@ final class MediaController extends Controller {
 	public function __construct(
 		IRequest $request,
 		private IConfig $config,
+		private \OCA\MDMedia\Service\MediaEvents $events,
 		private IUserSession $session,
 		private IGroupManager $groups,
 		private IRootFolder $root,
@@ -56,6 +57,19 @@ final class MediaController extends Controller {
 	#[NoAdminRequired]
 	#[NoCSRFRequired]
 	public function play(int $fileId): TemplateResponse {
+		return $this->resolve($fileId, false);
+	}
+
+	#[NoAdminRequired]
+	public function enqueue(int $fileId): TemplateResponse|RedirectResponse {
+		$result = $this->resolve($fileId, true);
+		if ($result->getStatus() === Http::STATUS_NOT_FOUND) {
+			return $result;
+		}
+		return new RedirectResponse($this->urls->linkToRoute('mdmedia.media.play', ['fileId' => $fileId]));
+	}
+
+	private function resolve(int $fileId, bool $enqueue): TemplateResponse {
 		$origin = $this->mediaOrigin();
 		$user = $this->session->getUser();
 		if ($origin === null || $user === null || $fileId < 1) {
@@ -68,9 +82,24 @@ final class MediaController extends Controller {
 		}
 		foreach ($candidates as $node) {
 			if ($node instanceof File && $node->isReadable() && preg_match('~^(audio|image|video)/~', $node->getMimetype())) {
-				$item = $this->config->getUserValue($user->getUID(), 'mdmedia', 'lookup_' . $fileId, '');
+				$uid = $user->getUID();
+				$index = json_decode($this->config->getUserValue($uid, 'mdmedia', 'index', '{}'), true);
+				$item = $index[$fileId] ?? '';
 				if (!preg_match('/^[0-9a-f]{32}$/D', $item)) {
-					return $this->page($origin, null, 'Media is still indexing this file.', Http::STATUS_ACCEPTED);
+					$household = $this->events->household($uid);
+					if ($enqueue && $household !== null) {
+						$this->events->changing($household, [$uid]);
+						$requested = json_decode($this->config->getUserValue($uid, 'mdmedia', 'requested', '[]'), true, flags: JSON_THROW_ON_ERROR);
+						array_unshift($requested, $fileId);
+						$this->config->setUserValue($uid, 'mdmedia', 'requested', json_encode(array_slice(array_values(array_unique($requested)), 0, 50)));
+						$this->config->setUserValue($uid, 'mdmedia', 'state', 'indexing');
+					}
+					$message = match ($this->config->getUserValue($uid, 'mdmedia', 'state', '')) {
+						'failed' => 'Indexing failed. Media will retry. Contact the operator if this continues.',
+						'ready' => 'This file could not be indexed. Check its format and download permission.',
+						default => 'Media is indexing your file. Check again in a moment.',
+					};
+					return $this->page($origin, null, $message, Http::STATUS_ACCEPTED);
 				}
 				return $this->page($origin, $origin . '/web/index.html#/details?id=' . $item);
 			}

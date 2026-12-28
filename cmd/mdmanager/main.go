@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -21,21 +23,46 @@ import (
 
 func main() {
 	socket := flag.String("socket", "", "path to the private operator Unix socket")
+	status := flag.String("status", "", "path to the read-only gateway socket")
 	events := flag.String("events", "", "path to the scoped Nextcloud event socket")
 	eventGroup := flag.Int("event-group", -1, "group allowed to connect to the event socket")
 	state := flag.String("state", "", "path to the reconciliation journal")
 	live := flag.String("live", "", "live subvolume for a projection")
+	secrets := flag.String("secrets", "/secrets", "private per-household configuration")
 	manifest := flag.String("manifest", "", "trusted media manifest for a projection")
 	flag.Parse()
 	if !filepath.IsAbs(*socket) || flag.NArg() == 0 {
-		log.Fatal("usage: mdmanager -socket /private/control.sock serve|status|create|begin|end|project|publish [household] [value]")
+		log.Fatal("usage: mdmanager -socket /private/control.sock serve|status|create|begin|expire|end|project|reconcile|publish [household] [value]")
 	}
 	args := flag.Args()
 	if args[0] == "serve" {
 		if !filepath.IsAbs(*state) || len(args) != 1 {
 			log.Fatal("serve requires an absolute journal path")
 		}
-		log.Fatal(serve(*socket, *state, *events, *eventGroup))
+		log.Fatal(serve(*socket, *state, *status, *events, *eventGroup))
+	}
+	if args[0] == "reconcile" {
+		if len(args) != 3 || !filepath.IsAbs(*live) || !filepath.IsAbs(*secrets) {
+			log.Fatal("reconcile requires private credentials, a live root, household and revision")
+		}
+		revision, err := strconv.ParseUint(args[2], 10, 64)
+		if err != nil || revision == 0 {
+			log.Fatal("invalid reconciliation revision")
+		}
+		var view control.Manifest
+		decoder := json.NewDecoder(os.Stdin)
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&view) != nil || decoder.Decode(new(any)) != io.EOF {
+			log.Fatal("invalid Nextcloud manifest")
+		}
+		index, err := control.Reconcile(context.Background(), *socket, *live, *secrets, args[1], revision, view)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(index); err != nil {
+			log.Fatal("index write failed")
+		}
+		return
 	}
 	if args[0] == "project" {
 		if len(args) != 3 || !filepath.IsAbs(*live) || !filepath.IsAbs(*manifest) {
@@ -94,7 +121,7 @@ func project(socket, live, manifest, household string, revision uint64) error {
 	return check()
 }
 
-func serve(socket, state, events string, eventGroup int) error {
+func serve(socket, state, status, events string, eventGroup int) error {
 	for _, directory := range []string{filepath.Dir(socket), filepath.Dir(state)} {
 		info, err := os.Stat(directory)
 		if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
@@ -118,6 +145,23 @@ func serve(socket, state, events string, eventGroup int) error {
 	journal := control.NewJournal(state)
 	if err := journal.RequireRecovery(); err != nil {
 		return err
+	}
+	if status != "" {
+		dir := filepath.Dir(status)
+		info, err := os.Lstat(dir)
+		if !filepath.IsAbs(status) || dir == filepath.Dir(socket) || dir == filepath.Dir(state) ||
+			err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+			return errors.New("gateway status socket requires a separate private directory")
+		}
+		reader, err := listenUnix(status, 0600, -1)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		go func() {
+			_ = newServer(control.StatusHandler(journal)).Serve(reader)
+			_ = listener.Close()
+		}()
 	}
 	if events != "" {
 		if !filepath.IsAbs(events) || eventGroup < 1 || filepath.Dir(events) == filepath.Dir(socket) {
@@ -197,8 +241,8 @@ func command(socket string, args []string) error {
 	case "status":
 		method = http.MethodGet
 	case "create":
-	case "begin":
-		endpoint += "/begin"
+	case "begin", "expire":
+		endpoint += "/" + action
 	case "end", "publish":
 		endpoint += "/" + action
 		count = 3

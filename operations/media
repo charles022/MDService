@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+household=${1:-}
+nextcloud=${2:-}
+container=${3:-}
+mode=${4:-}
+[[ $household =~ ^[a-z][a-z0-9-]{1,63}$ && ( $nextcloud == mdservice-*-nextcloud || $nextcloud == mdservice-nextcloud ) ]]
+[[ $container == mdservice-* && ( -z $mode || $mode == --watch ) ]]
+
+manager() {
+    podman exec -i "$container" "${MDS_MANAGER:-/usr/local/bin/mdmanager}" \
+        -socket "${MDS_CONTROL:-/control/control.sock}" -live /live "$@"
+}
+cloud() {
+    podman exec -i --user www-data "$nextcloud" php /var/www/html/custom_apps/mdmedia/index-media.php "$1" "$household"
+}
+refresh() {
+    local status revision
+    status=$(manager status "$household") || return 1
+    if jq -e '(.outstanding | length) > 0' >/dev/null <<< "$status"; then
+        return 2
+    fi
+    if jq -e '.revision == .published' >/dev/null <<< "$status"; then
+        if jq -e '.members != null and all(.members[]; (.expires // 0) == 0 or .expires > now)' >/dev/null <<< "$status"; then
+            return 0
+        fi
+        manager expire "$household" >/dev/null || return 1
+        status=$(manager status "$household") || return 1
+    fi
+    revision=$(jq -er '.revision' <<< "$status") || return 1
+    if ! cloud export | manager reconcile "$household" "$revision" | cloud import; then
+        cloud failed >/dev/null || true
+        return 1
+    fi
+    status=$(manager status "$household") || return 1
+    if ! jq -e --argjson revision "$revision" '.published == $revision and .revision == $revision' >/dev/null <<< "$status"; then
+        manager publish "$household" "$revision" >/dev/null || return 1
+    fi
+    echo "Media index verified at revision $revision."
+}
+
+manager create "$household" >/dev/null
+delay=1
+while true; do
+    status=0
+    refresh || status=$?
+    if [[ $mode != --watch ]]; then
+        if (( status == 2 )); then echo 'Waiting for in-flight changes to finish.' >&2; fi
+        exit "$status"
+    fi
+    if (( status == 1 )); then
+        echo "Media reconciliation failed. Retrying in $delay seconds." >&2
+        sleep "$delay"
+        delay=$((delay < 32 ? delay * 2 : 60))
+    else
+        delay=1
+        sleep 2
+    fi
+done

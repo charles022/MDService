@@ -4,90 +4,45 @@ declare(strict_types=1);
 
 namespace OCA\MDMedia\Listener;
 
+use OCA\MDMedia\Service\MediaEvents;
 use OCP\EventDispatcher\Event;
 use OCP\EventDispatcher\IEventListener;
-use OCP\IConfig;
-use OCP\IGroupManager;
-use OCP\IUserManager;
-use OCP\Share\Events\BeforeShareDeletedEvent;
-use OCP\Share\Events\ShareDeletedEvent;
+use OCP\Files\Events\Node\AbstractNodeEvent;
+use OCP\Files\Events\Node\AbstractNodesEvent;
+use OCP\Group\Events\BeforeUserAddedEvent;
+use OCP\Group\Events\BeforeUserRemovedEvent;
+use OCP\User\Events\BeforeUserDeletedEvent;
+use OCP\User\Events\UserChangedEvent;
 
-/** @implements IEventListener<BeforeShareDeletedEvent|ShareDeletedEvent> */
+/** @implements IEventListener<Event> */
 final class SharePermissionListener implements IEventListener {
-	/** @var array<string, array{string, string}> */
-	private array $operations = [];
-
-	public function __construct(
-		private IConfig $config,
-		private IUserManager $users,
-		private IGroupManager $groups,
-	) {
+	public function __construct(private MediaEvents $events, private \OCP\IConfig $config, private \OCP\Files\Mount\IMountManager $mounts) {
 	}
 
 	public function handle(Event $event): void {
-		if (!$event instanceof BeforeShareDeletedEvent && !$event instanceof ShareDeletedEvent) {
-			return;
-		}
-		$socket = $this->config->getSystemValueString('mdmedia.event_socket', '');
-		if ($socket === '') {
-			return;
-		}
-
-		$share = $event->getShare();
-		$shareId = $share->getFullId();
-		if ($event instanceof ShareDeletedEvent) {
-			if (isset($this->operations[$shareId])) {
-				[$household, $operation] = $this->operations[$shareId];
-				$this->send($socket, $household . '/end', ['operation' => $operation]);
-				unset($this->operations[$shareId]);
+		if ($event instanceof AbstractNodesEvent || $event instanceof AbstractNodeEvent) {
+			$nodes = $event instanceof AbstractNodesEvent ? [$event->getSource(), $event->getTarget()] : [$event->getNode()];
+			foreach ($nodes as $node) {
+				if (preg_match('~^/([^/]+)/files(?:/|$)~D', $node->getPath(), $match)) {
+					$this->events->source($match[1]);
+					$mount = $this->mounts->find($node->getPath());
+					if ($mount instanceof \OCA\Files_Sharing\SharedMount) {
+						$this->events->source((string)$mount->getShare()->getShareOwner());
+					}
+				}
 			}
-			return;
+		} elseif ($event instanceof BeforeUserAddedEvent || $event instanceof BeforeUserRemovedEvent) {
+			$id = $event->getGroup()->getGID();
+			$origins = json_decode($this->config->getAppValue('mdmedia', 'household_origins', '{}'), true, flags: JSON_THROW_ON_ERROR);
+			if (isset($origins[$id])) {
+				$this->events->changing($id, [], $event->getUser()->getUID());
+			}
+		} elseif ($event instanceof BeforeUserDeletedEvent || $event instanceof UserChangedEvent) {
+			if (!$event instanceof UserChangedEvent || $event->getFeature() === 'enabled') {
+				$this->events->source($event->getUser()->getUID());
+			}
+		} elseif (method_exists($event, 'getShare')) {
+			$this->events->share($event->getShare());
 		}
-
-		$ownerId = $share->getShareOwner();
-		$owner = is_string($ownerId) ? $this->users->get($ownerId) : null;
-		if ($owner === null) {
-			return;
-		}
-		$origins = json_decode($this->config->getAppValue('mdmedia', 'household_origins', '{}'), true);
-		if (!is_array($origins)) {
-			throw new \RuntimeException('Media household membership is unavailable.');
-		}
-		$households = array_intersect($this->groups->getUserGroupIds($owner), array_keys($origins));
-		if ($households === []) {
-			return;
-		}
-		if (count($households) !== 1) {
-			throw new \RuntimeException('Media household membership is ambiguous.');
-		}
-		$household = reset($households);
-		$result = $this->send($socket, $household . '/begin', []);
-		$operation = $result['operation'] ?? '';
-		if (!is_string($operation) || !preg_match('/^[a-f0-9]{48}$/D', $operation)) {
-			throw new \RuntimeException('Media permission invalidation could not be confirmed.');
-		}
-		$this->operations[$shareId] = [$household, $operation];
-	}
-
-	private function send(string $socket, string $route, array $body): array {
-		if (!preg_match('~^[a-z][a-z0-9-]{1,63}/(?:begin|end)$~D', $route)) {
-			throw new \RuntimeException('Media household identifier is unavailable.');
-		}
-		$curl = curl_init('http://localhost/households/' . $route);
-		curl_setopt_array($curl, [
-			CURLOPT_UNIX_SOCKET_PATH => $socket,
-			CURLOPT_PROXY => '',
-			CURLOPT_POST => true,
-			CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-			CURLOPT_POSTFIELDS => json_encode($body, JSON_THROW_ON_ERROR),
-			CURLOPT_RETURNTRANSFER => true,
-			CURLOPT_CONNECTTIMEOUT_MS => 800,
-			CURLOPT_TIMEOUT_MS => 1500,
-		]);
-		$response = curl_exec($curl);
-		if (!is_string($response) || curl_getinfo($curl, CURLINFO_RESPONSE_CODE) !== 200) {
-			throw new \RuntimeException('Media permission invalidation service is unavailable.');
-		}
-		return json_decode($response, true, flags: JSON_THROW_ON_ERROR);
 	}
 }

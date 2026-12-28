@@ -12,6 +12,7 @@ import (
 
 type MediaFile struct {
 	// Source is the locally verified path relative to the live subvolume.
+	ID       int64
 	Source   string
 	Member   string
 	Category string
@@ -36,6 +37,10 @@ func safePath(value string) bool {
 // household closed during replacement and wait for Jellyfin indexing before
 // publishing the corresponding journal revision.
 func BuildProjection(live, household string, files []MediaFile) error {
+	return buildLibraries(live, household, files, nil)
+}
+
+func buildLibraries(live, household string, files []MediaFile, members map[string]Member) error {
 	if !validID.MatchString(household) {
 		return errors.New("invalid household identifier")
 	}
@@ -66,7 +71,26 @@ func BuildProjection(live, household string, files []MediaFile) error {
 		return err
 	}
 	stage := path.Join("projection", household, filepath.Base(stageDir))
+	for uid := range members {
+		if !validID.MatchString(uid) {
+			return errors.New("invalid library owner")
+		}
+		for category := range mediaExtensions {
+			dir := path.Join(stage, uid, category)
+			if err := root.MkdirAll(dir, 0750); err != nil {
+				return err
+			}
+			// Jellyfin skips validation of empty library roots as offline.
+			// Keep an inert marker so deleting the last file removes its index.
+			if err := root.WriteFile(path.Join(dir, ".online"), nil, 0600); err != nil {
+				return err
+			}
+		}
+	}
 	for _, file := range files {
+		if subtitle(file.Name) && !associated(file, files) {
+			return errors.New("subtitle has no authorized video")
+		}
 		if err := linkMedia(root, stage, file); err != nil {
 			return fmt.Errorf("project authorized media: %w", err)
 		}
@@ -113,11 +137,15 @@ func syncDirectory(path string) error {
 func linkMedia(root *os.Root, stage string, file MediaFile) error {
 	if !validID.MatchString(file.Member) || !safePath(file.Source) || !safePath(file.Name) ||
 		!strings.HasPrefix(file.Source, "originals/") ||
-		!mediaExtensions[file.Category][strings.ToLower(path.Ext(file.Name))] ||
+		!mediaExtensions[file.Category][strings.ToLower(path.Ext(file.Name))] && !(subtitle(file.Name) && mediaExtensions[file.Category][".mp4"]) ||
 		!strings.EqualFold(path.Ext(file.Source), path.Ext(file.Name)) {
 		return errors.New("invalid media manifest entry")
 	}
 
+	parts := strings.SplitN(file.Source, "/", 4)
+	if len(parts) != 4 || parts[2] != "files" || !validID.MatchString(parts[1]) {
+		return errors.New("media must originate in a local member Files tree")
+	}
 	directory := ""
 	for _, component := range strings.Split(path.Dir(file.Source), "/") {
 		directory = path.Join(directory, component)
@@ -150,5 +178,5 @@ func linkMedia(root *os.Root, stage string, file MediaFile) error {
 	if !os.SameFile(source, linked) {
 		return errors.New("media source changed during projection")
 	}
-	return nil
+	return validateFormat(root, destination)
 }
