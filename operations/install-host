@@ -63,12 +63,13 @@ if ! service test -e "$release/.release"; then
     staging=$(service mktemp -d "$home/releases/pending.XXXXXXXX")
     owner git archive "$revision" | service tar -xf - -C "$staging"
     owner cat "$gpu_setup" | service tee "$staging/model_containers.py" >/dev/null
+    defaults="$owner_home/code/fedora_init/post-install-interactive/mdservice-mail.json"
+    if owner test -f "$defaults"; then
+        owner jq -ce '{username,recipient}' "$defaults" | service tee "$staging/mail-defaults.json" >/dev/null
+        service chmod 600 "$staging/mail-defaults.json"
+    fi
     printf '%s\n' "$revision" | service tee "$staging/.release" >/dev/null
     service mv -T "$staging" "$release"
 fi
-if ! service test -e "$home/app"; then
-    service ln -s "$release" "$home/app"
-elif [[ $(service readlink "$home/app") != "$release" ]]; then
-    echo "Release staged. Run operations/as-service operations/stack update $revision to activate."
-fi
+service "$release/operations/select-release" "$data" "$revision" "${1:-}"
 echo 'Host prepared. No inbound firewall changes or public listeners enabled.'

@@ -27,6 +27,12 @@ Baseline `1ea0cdd` on main. The following evidence comes from generated fixtures
 - Empty Jellyfin roots could retain a stale index. An inert marker keeps those mounts recognizable during scans. An interrupted import cannot publish the new member permissions.
 - A colliding disposable port and Chromium network changes occurred during concurrent tests. The lab now rejects occupied ports before provisioning. Browser runs isolate origin resolution and retry initial navigation on network-change errors.
 
+## 2026-12-31 · 7910 · Interrupted commissioning
+
+The operator's installer completed host preparation and the Cloudflare zone and DNS reads, then stopped at SMTP with `SMTPServerDisconnected`. The token save precedes that failure. The service's protected files were not inspected. Both the host and the pinned Nextcloud image reached Gmail with verified implicit TLS on port 465. Authentication and delivery still require the operator's private session.
+
+`make doctor`, `operations/commission --check`, `make verify-cloud` and `make verify-provision` passed. The release tests cover interrupted first installs and refusal to switch deployed storage. A separate pseudo-terminal test used generated secrets and a local TLS SMTP server to check visible defaults, hidden input, disconnect handling, token reuse and login. `MDS_GPU_LABEL=type:mdservice_gpu_t make verify-gpu` passed on the RTX 3060 Ti under the checkout owner. The service account still needs its own production playback check.
+
 ## Production evidence still required
 
 The [approved plan](PLAN.md) and [launch runbook](operations/LAUNCH.md) define the remaining gates. No production deployment, trusted public TLS, real Cloudflare record or real SMTP delivery has been attested. Verify service-UID confinement, actual GPU operation, boot recovery, timer execution, pressure behavior on the live SSD, private acceptance, production recovery, external unaided access and physical mobile and TV coverage. The migration drill used a temporary filesystem. No separate physical backup SSD was installed. Live storage is unencrypted and the default encrypted repository shares the SSD. Same-device failure can destroy both.

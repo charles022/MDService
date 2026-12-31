@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Run as the service owner after staging. A live update always goes through stack update.
+set -euo pipefail
+umask 077
+data=$1
+revision=$2
+release=$HOME/releases/$revision
+app=$HOME/app
+empty_dir() { [[ $(find "$1" -maxdepth 0 -type d -empty) == "$1" ]]; }
+[[ $revision =~ ^[a-f0-9]{40}$ && $(cat "$release/.release") == "$revision" ]]
+exec 9>>"$HOME/secrets/cloud.lock"
+flock -n 9 || { echo 'Another cloud setup or certificate operation is running.' >&2; exit 1; }
+if [[ ! -e $app && ! -L $app ]]; then
+    ln -s "$release" "$app"
+elif [[ $(readlink "$app") != "$release" ]]; then
+    if [[ ${3:-} != --commission ]]; then
+        echo "Release staged. Run operations/as-service operations/stack update $revision to activate."
+        exit
+    fi
+    # An interrupted credential prompt can leave app pinned before there is a stack to update.
+    if [[ ! -L $app || $(readlink "$app") != "$HOME/releases/$(cat "$app/.release")" ||
+          -e $app/.built || -e $HOME/state || -e $HOME/secrets/backup.key ||
+          -e $HOME/.config/containers/systemd || -e $HOME/verified ]] ||
+       ! empty_dir "$data/live" || ! empty_dir "$data/repository"; then
+        echo 'An earlier deployment exists. Use the documented update or recovery procedure.' >&2
+        exit 1
+    fi
+    ln -s "$release" "$HOME/app-$$"
+    mv -T "$HOME/app-$$" "$app"
+    echo 'Resuming initial setup on the new release. Saved credentials are unchanged.'
+fi

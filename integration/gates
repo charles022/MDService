@@ -6,9 +6,33 @@ cd "$(dirname "$0")/.."
 sandbox=$(mktemp -d)
 trap 'find "$sandbox" -depth -delete' EXIT
 mkdir "$sandbox/operations"
-cp operations/launch "$sandbox/operations/"
+cp operations/{launch,select-release} "$sandbox/operations/"
 git rev-parse HEAD > "$sandbox/.release"
 cd "$sandbox"
+
+export HOME="$sandbox/service"
+prior=$(openssl rand -hex 20)
+next=$(cat .release)
+mkdir -p "$HOME"/{secrets,releases/"$prior",releases/"$next"} data/{repository,live}
+printf '%s\n' "$prior" > "$HOME/releases/$prior/.release"
+cp .release "$HOME/releases/$next/"
+operations/select-release "$sandbox/data" "$prior"
+operations/select-release "$sandbox/data" "$next" >/dev/null
+[[ $(cat "$HOME/app/.release") == "$prior" ]]
+for marker in "$HOME/app/.built" "$HOME/state" "$HOME/secrets/backup.key" data/repository/config data/live/current; do
+    touch "$marker"
+    if operations/select-release "$sandbox/data" "$next" --commission 2>/dev/null; then
+        echo "Changed the release of an existing deployment." >&2
+        exit 1
+    fi
+    [[ $(cat "$HOME/app/.release") == "$prior" ]]
+    unlink "$marker"
+done
+operations/select-release "$sandbox/data" "$next" --commission
+operations/select-release "$sandbox/data" "$next" --commission
+cmp -s "$HOME/app/.release" .release
+echo 'An interrupted first install can resume on a new release. Existing deployments stay pinned.'
+
 cat >git <<'CHECK'
 #!/bin/bash
 [[ $1 == rev-parse && $2 == HEAD ]] && cat .release

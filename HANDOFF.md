@@ -1,10 +1,10 @@
 # Handoff — MDService commissioning and launch
 
-Updated 2026-12-28
+Updated 2026-12-31
 
 ## State
 
-Phase 1 work is committed on the existing main branch. The 7910 checkout uses the service-specific entrypoint added in fedora_init commit `459980f`. Preserve the unrelated company deployment and its working-tree changes. No privileged host installation, real credentials, public DNS publication, firewall rule or enrollment change has been performed.
+The first commissioning run prepared 7910 and saved the Cloudflare token after the zone and DNS read checks. It stopped on an SMTP disconnect before saving mail settings. Resume with `make commission` from the updated main branch. The installer can switch an unbuilt first installation with empty storage to the new release. Preserve the unrelated company deployment and its working-tree changes.
 
 ## Read first
 
@@ -22,7 +22,7 @@ cd /home/chuck/MDService
 make commission
 ```
 
-Use interactive sudo, a dedicated Cloudflare token limited to morandata.com with Zone Read and DNS Edit, implicit-TLS SMTP credentials, sender and operator test recipient, router access and an independent password manager. Save the backup credential and follow the reservation, TCP forwarding and mailbox confirmation prompts. Retry the same command after a local interruption. Never paste credentials, recovery or verification codes into chat.
+Use interactive sudo. Check for the saved Cloudflare token confirmation. Review the visible mail defaults, press Enter and supply the sending account's Google app password. Save the backup credential in an independent password manager and follow the reservation, TCP forwarding and mailbox confirmation prompts. Retry the same command after a local interruption. Never paste credentials, recovery or verification codes into chat.
 
 ## Resume
 

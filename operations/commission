@@ -21,7 +21,7 @@ fi
 [[ $# == 0 && -t 0 && -t 1 ]] || fail 'Use a private local terminal for make commission.'
 git diff --quiet HEAD -- || fail 'Commission the committed release from a clean checkout.'
 sudo -v
-sudo operations/install-host
+sudo operations/install-host --commission
 revision=$(git rev-parse HEAD)
 [[ $(operations/as-service cat .release) == "$revision" ]] || fail 'An earlier release is active. Use the documented update procedure.'
 operations/as-service operations/cloud setup

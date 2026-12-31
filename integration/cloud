@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the update planner and certificate handoff without an external account."""
+import getpass
 import io
 import json
 import os
@@ -104,3 +105,57 @@ with tempfile.TemporaryDirectory() as tmp:
         cloud["setup"]()
         assert smtp.call_count == 2
 print("Recommissioning validated saved SMTP settings and required escrow for a changed key.")
+
+# Interrupt setup after the Cloudflare check, then resume without entering the token again.
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    root = home / "secrets"
+    root.mkdir()
+    (home / "app").mkdir()
+    mail, token_file = root / "smtp.json", root / "cloudflare.token"
+    username, recipient = (secrets.token_hex(8) + "@example.invalid" for _ in range(2))
+    password = secrets.token_hex(8)
+    write(home / "app/mail-defaults.json", json.dumps(dict(username=username, recipient=recipient)).encode())
+    write(home / "app/.release", secrets.token_hex(20).encode())
+    output = io.StringIO()
+    with patch.dict(scope, HOME=home, ROOT=root, MAIL=mail, TOKEN=token_file,
+                    zone=lambda value: "/records", changes=lambda *args: []), \
+            patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys, "stdout", output), \
+            patch.object(output, "isatty", return_value=True), patch("builtins.input", return_value="") as visible, \
+            patch.object(getpass, "getpass", side_effect=[token, password, " ".join(password)]) as hidden, \
+            patch.object(smtplib, "SMTP_SSL") as smtp:
+        smtp.side_effect = smtplib.SMTPServerDisconnected(password)
+        try:
+            cloud["setup"]()
+            raise AssertionError("disconnected SMTP accepted")
+        except SystemExit as failure:
+            assert "disconnect" in str(failure).lower() and password not in str(failure)
+        assert smtp.call_count == 2 and cloud["read"](token_file) == token and not mail.exists()
+        original = token_file.stat().st_ino
+        smtp.side_effect = None
+        cloud["setup"]("mail")
+        assert token_file.stat().st_ino == original
+        assert hidden.call_count == 3 and visible.call_count == 2
+        assert all(v in output.getvalue() for v in ("smtp.gmail.com", "465", username, recipient))
+        assert all(v not in output.getvalue() for v in (token, password))
+        saved = json.loads(cloud["read"](mail))
+        assert saved == dict(host="smtp.gmail.com", port=465, username=username, password=password,
+                             sender=username, recipient=recipient)
+        login = smtp.return_value.__enter__.return_value.login
+        assert login.call_count == 1 and login.call_args.args == (username, password)
+        login.side_effect = smtplib.SMTPAuthenticationError(535, password.encode())
+        hidden.side_effect = [secrets.token_hex(8)]
+        try:
+            cloud["setup"]("mail")
+            raise AssertionError("rejected password accepted")
+        except SystemExit as failure:
+            assert "rejected" in str(failure) and password not in str(failure)
+        assert login.call_count == 2 and json.loads(cloud["read"](mail)) == saved
+        login.side_effect = None
+        custom = secrets.token_hex(8) + ".test"
+        visible.side_effect = ["edit", custom, "2465", "", "", ""]
+        hidden.side_effect = [" ".join(password)]
+        cloud["setup"]("mail")
+        saved = json.loads(cloud["read"](mail))
+        assert (saved["host"], saved["port"], saved["password"]) == (custom, 2465, " ".join(password))
+print("SMTP disconnect preserved the token. Visible mail defaults, hidden password and overrides passed.")

@@ -135,35 +135,101 @@ def prompt(label):
     return value
 
 
+def mail_settings():
+    defaults = MAIL if MAIL.exists() else HOME / "app/mail-defaults.json"
+    saved = json.loads(read(defaults)) if defaults.exists() else {}
+    fields = {"host": "SMTP host with implicit TLS", "port": "TLS port", "username": "SMTP username",
+              "sender": "Sender address", "recipient": "Operator test recipient"}
+    # Only copy visible fields. A saved configuration also contains the password.
+    username = saved.get("username", "")
+    values = dict(host=saved.get("host", "smtp.gmail.com"), port=str(saved.get("port", 465)),
+                  username=username, sender=saved.get("sender", username), recipient=saved.get("recipient", ""))
+    edit = not all(values.values())
+    if not edit:
+        for key, label in fields.items():
+            print(f"{label}  {values[key]}")
+        choice = input("Press Enter to use these settings or type edit to change them. ").strip().lower()
+        if choice not in ("", "edit"):
+            sys.exit("Unrecognized choice. Enter the password only at the hidden prompt.")
+        edit = choice == "edit"
+    if edit:
+        for key, label in fields.items():
+            default = values[key]
+            if key == "sender" and default == username:
+                default = values["username"]
+            hint = f" [{default}]" if default else ""
+            values[key] = input(f"{label}{hint} ").strip() or default
+    if any(not v or any(ord(c) < 32 for c in v) for v in values.values()):
+        sys.exit("Complete all SMTP settings.")
+    if not values["port"].isdecimal() or not 0 < int(values["port"]) <= 65535:
+        sys.exit("Enter a numeric TLS port between 1 and 65535.")
+    values["port"] = int(values["port"])
+    if not all(re.fullmatch(r"[^\s@,<>]+@[^\s@,<>]+", values[k]) for k in ("sender", "recipient")):
+        sys.exit("Enter a single email address for the sender and test recipient.")
+    if values["host"].lower() == "smtp.gmail.com":
+        if values["port"] != 465:
+            sys.exit("Gmail requires port 465 for implicit TLS.")
+        print("Use an MDService app password for the sending account from https://myaccount.google.com/apppasswords")
+        values["password"] = "".join(prompt("Google app password").split())
+        if len(values["password"]) != 16:
+            sys.exit("Enter the 16-character Google app password generated for the sending account.")
+    else:
+        values["password"] = prompt("SMTP password")
+    return values
+
+
 def mail_test(settings):
     ctx = ssl.create_default_context()
     # Nextcloud 35 cannot require a successful STARTTLS upgrade. Match its
     # explicit SSL mode here, including when the provider uses a custom port.
-    with smtplib.SMTP_SSL(settings["host"], settings["port"], timeout=30, context=ctx) as smtp:
-        smtp.login(settings["username"], settings["password"])
+    host, port = settings["host"], settings["port"]
+    for attempt in range(2):
+        stage = "connecting over implicit TLS"
+        try:
+            with smtplib.SMTP_SSL(host, port, timeout=30, context=ctx) as smtp:
+                stage = "signing in"
+                smtp.login(settings["username"], settings["password"])
+            return
+        except smtplib.SMTPAuthenticationError:
+            hint = "Check the username and password."
+            if host.lower() == "smtp.gmail.com":
+                hint = "Use a Google app password for the sending account."
+            sys.exit(f"SMTP login rejected by {host}. {hint}")
+        except smtplib.SMTPServerDisconnected:
+            message = f"SMTP server {host}:{port} disconnected while {stage}."
+            if attempt:
+                sys.exit(message + " The Cloudflare token is saved. Check the SMTP settings before retrying.")
+            print(message, "Retrying once.")
+        except OSError as error:
+            sys.exit(f"SMTP failed while {stage} on {host}:{port} ({type(error).__name__}). Check the server and TLS port.")
 
 
 def setup(replace=None):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         sys.exit("Use a private local terminal.")
     warnings.simplefilter("error", getpass.GetPassWarning)
-    token = read(TOKEN) if TOKEN.exists() and replace != "token" else prompt("Cloudflare API token for morandata.com only")
+    reuse = TOKEN.exists() and replace != "token"
+    if reuse:
+        token = read(TOKEN)
+    else:
+        print("At https://dash.cloudflare.com/profile/api-tokens choose Create token, then Edit Zone DNS.")
+        print("Limit it to morandata.com with Zone Read and DNS Edit.")
+        token = prompt("Cloudflare API token for morandata.com only")
     try:
         route = zone(token)
         changes(token, route, "")
     except (OSError, KeyError, ValueError):
-        sys.exit("Cloudflare validation failed. Check connectivity, zone access and token validity.")
-    write(TOKEN, token.encode())
+        hint = " To replace a revoked token, run operations/as-service operations/cloud replace-token." if reuse else ""
+        sys.exit("Cloudflare validation failed. Check connectivity, zone access and token validity." + hint)
+    if not reuse:
+        write(TOKEN, token.encode())
+    print("Reused saved Cloudflare token." if reuse else "Saved Cloudflare token.", "Zone and DNS read checks passed.")
     if replace == "token":
         return
     if MAIL.exists() and replace != "mail":
         mail_test(json.loads(read(MAIL)))
     else:
-        smtp = dict(host=prompt("SMTP host with implicit TLS"), port=int(prompt("TLS port, usually 465")),
-                    username=prompt("SMTP username"), password=prompt("SMTP password"),
-                    sender=prompt("Sender address"), recipient=prompt("Operator test recipient"))
-        if not 0 < smtp["port"] <= 65535 or not all(re.fullmatch(r"[^\s@,<>]+@[^\s@,<>]+", smtp[k]) for k in ("sender", "recipient")):
-            raise ValueError
+        smtp = mail_settings()
         mail_test(smtp)
         if replace == "mail":
             release = (HOME / "app/.release").read_text().strip()
