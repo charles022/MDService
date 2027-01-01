@@ -223,6 +223,22 @@ def mail_test(settings):
             sys.exit(f"SMTP failed while {stage} on {host}:{port} ({type(error).__name__}). Check the server and TLS port.")
 
 
+def validate_token(token, reuse):
+    try:
+        changes(token, zone(token), "")
+    except (OSError, KeyError, ValueError):
+        hint = " To replace a revoked token, run operations/as-service operations/cloud replace-token." if reuse else ""
+        sys.exit("Cloudflare validation failed. Check connectivity, zone access and token validity." + hint)
+
+
+def check_saved():
+    key = read(KEY)
+    if len(key) < 32 or read(ROOT / "escrowed") != hashlib.sha256(key.encode()).hexdigest():
+        sys.exit("Complete backup credential confirmation in a private terminal.")
+    validate_token(read(TOKEN), True)
+    mail_test(json.loads(read(MAIL)))
+
+
 def setup(replace=None):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         sys.exit("Use a private local terminal.")
@@ -234,12 +250,7 @@ def setup(replace=None):
         print("At https://dash.cloudflare.com/profile/api-tokens choose Create token, then Edit Zone DNS.")
         print("Limit it to morandata.com with Zone Read and DNS Edit.")
         token = prompt("Cloudflare API token for morandata.com only")
-    try:
-        route = zone(token)
-        changes(token, route, "")
-    except (OSError, KeyError, ValueError):
-        hint = " To replace a revoked token, run operations/as-service operations/cloud replace-token." if reuse else ""
-        sys.exit("Cloudflare validation failed. Check connectivity, zone access and token validity." + hint)
+    validate_token(token, reuse)
     if not reuse:
         write(TOKEN, token.encode())
     print("Reused saved Cloudflare token." if reuse else "Saved Cloudflare token.", "Zone and DNS read checks passed.")
@@ -252,7 +263,8 @@ def setup(replace=None):
         mail_test(smtp)
         if replace == "mail":
             release = (HOME / "app/.release").read_text().strip()
-            (HOME / "state/acceptance" / (release + ".mail")).unlink(missing_ok=True)
+            for suffix in (".mail", ".pending-mail"):
+                (HOME / "state/acceptance" / (release + suffix)).unlink(missing_ok=True)
         write(MAIL, json.dumps(smtp).encode())
     if replace == "mail":
         return
@@ -278,10 +290,10 @@ if __name__ == "__main__":
     os.umask(0o077)
     if HOME != Path("/var/lib/mdservice") or os.getuid() == 0:
         sys.exit("Run through operations/as-service.")
-    tasks = {"setup": setup, "issue": certificate, "renew": certificate, "update": update,
+    tasks = {"setup": setup, "check": check_saved, "issue": certificate, "renew": certificate, "update": update,
              "replace-token": lambda: setup("token"), "replace-mail": lambda: setup("mail")}
     if len(sys.argv) != 2 or sys.argv[1] not in tasks:
-        sys.exit("Usage: cloud setup|issue|renew|update|replace-token|replace-mail")
+        sys.exit("Usage: cloud setup|check|issue|renew|update|replace-token|replace-mail")
     try:
         with (ROOT / "cloud.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

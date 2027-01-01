@@ -80,11 +80,23 @@ stage=private-acceptance
 export MDS_LAB_DIR=$lab
 release=$(git rev-parse HEAD)
 printf '%s\n' "$release" > "$lab/.release"
-operations/acceptance mail
-operations/acceptance mail
-operations/acceptance seed
-operations/acceptance seed
 state=$lab/state/acceptance/$release
+expect_pending() {
+    local result=0
+    operations/acceptance mail-service || result=$?
+    [[ $result == 3 && -s $state.pending-mail && ! -e $state.mail ]]
+}
+expect_pending </dev/null
+first=$(stat -c %i "$state.pending-mail")
+openssl rand -hex 32 | expect_pending
+[[ $(stat -c %i "$state.pending-mail") == "$first" ]]
+sha256sum < "$lab/io/receipt" | cut -d' ' -f1 | operations/acceptance mail-service
+[[ ! -e $state.pending-mail && $(cat "$state.mail") == "$release" ]]
+unlink "$state.mail"
+operations/acceptance mail
+operations/acceptance mail
+operations/acceptance seed
+operations/acceptance seed
 [[ $(stat -c %a "$state.json") == 600 && $(cat "$state.mail") == "$release" ]]
 jq -e '[.households[].members[]] | length == 3 and all(.[]; (.codes | length) == 10)' "$state.json" >/dev/null
 check_fixture() {

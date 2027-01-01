@@ -13,7 +13,7 @@ Complete and publicly launch MDService from 1ea0cdd on main. Keep enrollment clo
 
 ## Owner checkpoint
 
-Once autonomous work passes, run make commission on 7910 for sudo, a morandata.com Zone Read and DNS Edit token, SMTP and test recipient, LAN reservation and TCP 443 to 8443 forwarding, and independent password-manager escrow of the recovery key. Resume from the recorded state. Keep secrets outside Git, chat and diagnostics.
+Authorize the private systemd job once with make commission on 7910. Supply missing credentials only, including the morandata.com Zone Read and DNS Edit token, SMTP, test recipient and independent password-manager escrow of the recovery key. Resume from the recorded state. Confirm delivery before private attestation. Confirm LAN reservation and TCP 443 to 8443 forwarding before publication. Keep secrets outside Git, chat and diagnostics.
 
 ## Phase 2
 

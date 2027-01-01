@@ -3,6 +3,7 @@
 import base64
 import fcntl
 import getpass
+import hashlib
 import hmac
 import json
 import os
@@ -36,8 +37,8 @@ else:
     if release != Path('/data/MDService/live/current/.release').read_text().strip():
         sys.exit('Check the active deployment release.')
 
-if not re.fullmatch('[a-f0-9]{40}', release) or sys.argv[1:] not in (['seed'], ['mail'], ['cleanup']):
-    sys.exit('Usage: operations/acceptance seed | mail | cleanup')
+if not re.fullmatch('[a-f0-9]{40}', release) or sys.argv[1:] not in (['seed'], ['mail'], ['mail-service'], ['cleanup']):
+    sys.exit('Usage: operations/acceptance seed | mail | mail-service | cleanup')
 state = home / 'state'
 private = state / 'acceptance'
 private.mkdir(parents=True, exist_ok=True)
@@ -67,18 +68,29 @@ def check_private():
         sys.exit('Expected a loopback-only listener.')
 
 
-def verify_mail():
+def verify_mail(background):
     if mail.exists() and read(mail) == release:
         print('Nextcloud delivery already confirmed for this release.')
+        return
+    pending = file.with_suffix('.pending-mail')
+    if background and pending.exists() and 0 <= time.time() - pending.stat().st_mtime < 86400:
+        response = sys.stdin.buffer.readline(66).strip()
+        if not re.fullmatch(b'[a-f0-9]{64}', response) or not secrets.compare_digest(read(pending).encode(), response):
+            sys.exit(3)
+        write(mail, (release + '\n').encode())
+        pending.unlink()
         return
     if lab:
         smtp = dict(recipient=secrets.token_hex(8) + '@mdservice.test', host='127.0.0.1', port=2525)
     else:
-        if not sys.stdin.isatty() or not sys.stdout.isatty():
+        if not background and (not sys.stdin.isatty() or not sys.stdout.isatty()):
             sys.exit('Use a private local terminal for delivery confirmation.')
         smtp = json.loads(read(home / 'secrets/smtp.json'))
-    code = secrets.token_hex(5)
+    code = secrets.token_hex(16 if background else 5)
     invoke('mail', recipient=smtp['recipient'], host=smtp['host'], port=smtp['port'], code=code)
+    if background:
+        write(pending, hashlib.sha256(code.encode()).hexdigest().encode())
+        sys.exit(3)
     if lab:
         received = (home / 'io/receipt').read_text()
     else:
@@ -87,6 +99,7 @@ def verify_mail():
     if not secrets.compare_digest(received.strip(), code):
         sys.exit('Delivery unconfirmed. Repeat the mail check.')
     write(mail, (release + '\n').encode())
+    pending.unlink(missing_ok=True)
     print('Nextcloud delivery confirmed for this release.')
 
 
@@ -165,8 +178,8 @@ try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if sys.argv[1] != 'cleanup':
             check_private()
-        if sys.argv[1] == 'mail':
-            verify_mail()
+        if sys.argv[1] in ('mail', 'mail-service'):
+            verify_mail(sys.argv[1] == 'mail-service')
         else:
             manage(sys.argv[1] == 'cleanup')
 except (OSError, ValueError, KeyError, subprocess.CalledProcessError, EOFError):

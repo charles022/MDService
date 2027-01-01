@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Runs only as mdservice, from the release selected at installation.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+home=/var/lib/mdservice
+control=/var/lib/mdservice-commission
+live=/data/MDService/live/current
+unit=mdservice-commission
+units=$home/.config/systemd/user
+state=$home/state
+revision=$(cat .release)
+[[ $(id -un) == mdservice && $HOME == "$home" && $revision =~ ^[a-f0-9]{40}$ ]]
+work=$home/commission/$revision
+receipt=$state/acceptance/$revision
+ctl() { systemctl --user "$@"; }
+report() {
+    printf '%s %s %s\n' "$revision" "$(date -u +%FT%TZ)" "$*" > "$control/status"
+    printf '%s\n' "$*"
+}
+guard() {
+    if [[ $(pwd -P) != "$(realpath "$home/app")" || -e $state/public ||
+          -e $state/budget/enrollment-open || -e $state/recovery.pending ||
+          -e $home/verified/private || -e $home/verified/public || -e $receipt.clean ||
+          ( -e $work/setup && ! -f $live/.release ) ]] ||
+       { [[ -e $live/.release ]] && ! cmp -s .release "$live/.release"; }; then
+        report 'Stopped. Check release, recovery, publication and enrollment state.'
+        exit 1
+    fi
+}
+
+install_job() {
+    guard
+    if [[ ! -d $work && -e $live/.release ]]; then
+        echo 'Use the update or recovery procedure for an existing deployment.' >&2
+        exit 1
+    fi
+    for credential in cloudflare.token smtp.json backup.key escrowed; do
+        if [[ ! -s $home/secrets/$credential ]]; then
+            operations/cloud setup
+            break
+        fi
+    done
+    mkdir -p "$units" "$work"
+    cat > "$units/$unit.service" <<UNIT
+[Unit]
+Description=Private MDService commissioning
+ConditionPathExists=!$work/done
+ConditionPathExists=!$state/public
+ConditionPathExists=!$state/recovery.pending
+[Service]
+Type=exec
+UMask=0077
+Environment=PATH=/usr/local/bin:/usr/bin:/usr/sbin
+WorkingDirectory=$home/releases/$revision
+ExecStart=$home/releases/$revision/operations/commission-service run
+[Install]
+WantedBy=default.target
+UNIT
+    cat > "$units/$unit.path" <<UNIT
+[Unit]
+Description=Watch for MDService commissioning requests
+[Path]
+PathChanged=$control/request
+[Install]
+WantedBy=default.target
+UNIT
+    ctl daemon-reload
+    ctl enable "$unit.service" "$unit.path"
+    ctl restart "$unit.path"
+    report 'Queued for private commissioning.'
+    if ! ctl start --no-block "$unit.service"; then
+        : > "$control/status"
+        exit 1
+    fi
+}
+
+step() {
+    local stage=$1 delay result detail reason
+    shift
+    [[ ! -f $work/$stage ]] || return 0
+    for delay in 0 60 300; do
+        if (( delay )); then
+            report "Retrying $stage in $delay seconds."
+            sleep "$delay"
+        fi
+        guard
+        report "Running $stage."
+        # Keep subprocess output out of the journal and the operator's status file.
+        if detail=$("$@" 2>&1 >/dev/null | tail -c 4096); then
+            touch "$work/$stage"
+            return 0
+        else
+            result=$?
+        fi
+        case $detail in
+            *'SMTP login rejected'*) reason='SMTP login was rejected.'; break ;;
+            *'Cloudflare validation failed'*) reason='Cloudflare validation failed.' ;;
+            *'DNS-01 propagation failed'*) reason='DNS-01 propagation failed.' ;;
+            *'rate limited'*) reason='Certificate issuance was rate limited.'; break ;;
+            *'backup credential confirmation'*) reason='Backup credential confirmation is required.'; break ;;
+            *'Write admission closed'*) reason='Check free space and backup headroom.'; break ;;
+            *) reason="Exit status $result." ;;
+        esac
+    done
+    report "Failed at $stage. $reason Run make resume after correcting the failure."
+    exit 1
+}
+
+run_job() {
+    [[ -d $work && ! -f $work/done ]] || exit 0
+    guard
+    step credentials operations/cloud check
+    step certificate operations/cloud issue
+    step setup operations/stack setup
+    if ! ctl is-active --quiet mdservice.target && ! operations/stack start >/dev/null 2>&1; then
+        report 'Private stack restart failed. Check the installed units before resuming.'
+        exit 1
+    fi
+    step seed operations/acceptance seed
+    step playback operations/probe
+    step backup operations/stack backup
+    step restart-playback operations/probe
+    step health operations/stack status
+    guard
+    report 'Checking Nextcloud mail delivery.'
+    local result=0
+    operations/acceptance mail-service < "$control/request" >/dev/null 2>&1 || result=$?
+    case $result in
+        0) report 'Private commissioning complete. Publication and enrollment remain closed.'
+           touch "$work/done" ;;
+        3) report 'Waiting for mailbox confirmation. Use make confirm-mail.' ;;
+        *) report 'Mail test failed. Check SMTP delivery and run make resume.'; exit 1 ;;
+    esac
+}
+
+case ${1:-} in
+    install) install_job ;;
+    run) run_job ;;
+    *) exit 1 ;;
+esac

@@ -14,6 +14,7 @@ Run on Fedora with rootless Podman, user systemd and enforcing SELinux. The test
 | `make build` and `make test` | Pinned Go binaries and race tests |
 | `make verify-selinux` | Link policy in an isolated Fedora policy store and check kernel resource denials |
 | `make verify-provision` | Private synthetic acceptance with production TOTP and enrollment closed |
+| `make verify-commission` | Isolated systemd worker, retry limits, resumption, private gates and delivery confirmation |
 | `make verify-accounts` | Local SMTP capture, enrollment, TOTP, recovery, household access, quota and suspension |
 | `make integration` | Two real Jellyfin servers, private networks, sharing, reconciliation, OIDC, Playwright, pairing and revocation |
 | `make verify-playback` | 4K HEVC, audio selection, remux, seek and CPU decode/transcode with Jellyfin FFmpeg |
@@ -26,15 +27,25 @@ Set `MDS_CAPTURE=1` for masked Playwright captures in the ignored `.artifacts/` 
 
 ## Commission 7910
 
-Run `make commission` from the clean, reviewed release on the host. Use a private local terminal with recording disabled. The installer creates the locked service account, stages the release under `/var/lib/mdservice`, installs the confined SELinux module and prepares `/data/MDService`. It uses the maintained NVIDIA CDI integration and leaves the company deployment and drivers alone. Dependencies and recovery are also available through `~/code/fedora_init/post-install-interactive/mdservice`.
+Run `make commission` from the clean, reviewed release on 7910. Use a private local terminal with recording disabled. One sudo authorization stages the release, prepares the locked service account, SELinux policy and storage, and installs a background job in the account's lingering systemd user manager. The installer reuses saved credentials. After it reports that the job is running, you can close the terminal. Dependencies and recovery are also available through `~/code/fedora_init/post-install-interactive/mdservice`.
 
 Supply a dedicated [Cloudflare token](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/) limited to Zone Read and DNS Edit on morandata.com. Setup saves the token after checking zone and DNS reads, before prompting for SMTP. An SMTP failure leaves this token in place. The later Let's Encrypt DNS-01 step exercises DNS writes for files.morandata.com and *.media.morandata.com without publishing address records.
 
 Review the displayed mail settings. Press Enter to accept them or type `edit`. The installer stages the optional `username` and `recipient` from `~/code/fedora_init/post-install-interactive/mdservice-mail.json` with each new release. The sender defaults to the username. For Gmail, use `smtp.gmail.com`, implicit TLS on port 465 and a [Google app password](https://myaccount.google.com/apppasswords) created under the sending account. Other providers must also support implicit TLS. Keep the password out of the defaults file.
 
-Save the generated Restic key in an independent password manager and paste it back into the private terminal. Confirm mail delivery there using the code in **MoranData Files delivery check**. Never put secrets in the repository, command arguments, diagnostics or chat.
+On first setup, save the generated Restic key in an independent password manager and paste it back into the private terminal. Never put secrets in the repository, command arguments, diagnostics or chat.
 
-Reserve the displayed address for 7910 on the router and forward public TCP 443 to TCP 8443 at that address. The private gateway binds to loopback. Router settings require later off-LAN confirmation. Rerun commissioning after an interruption. To correct saved credentials, use `operations/as-service operations/cloud replace-token` or `operations/as-service operations/cloud replace-mail` from a private terminal and rerun commissioning. Each replacement is tested before saving. Do not run commissioning against a public deployment as a routine restart.
+The job checks credentials and DNS-01, builds and starts the loopback stack, seeds synthetic households, probes playback and isolation, verifies an encrypted backup, repeats the probe after restart and checks health. It then sends **MoranData Files delivery check**. The checkout owner can use these commands without sudo.
+
+| Command | Action |
+|---|---|
+| `make status` | Show the installed release, time and last commissioning stage. This is separate from live service health. |
+| `make resume` | Signal the installed job after an interruption. Completed stages are skipped. |
+| `make confirm-mail` | Enter the newest mailed delivery code at the hidden prompt. Only a digest goes to the service. After 24 hours use `make resume` to request a fresh code. |
+
+The job retries failed steps after one and five minutes, stopping early on credential rejection, rate limits or storage pressure. Unfinished work resumes at boot. The systemd path unit watches a fixed request file. It cannot execute supplied commands or change the installed release. To replace credentials, use `operations/as-service operations/cloud replace-token` or `operations/as-service operations/cloud replace-mail` privately. Each replacement is tested before saving.
+
+Commissioning never publishes the gateway, attests to a production pass or enables enrollment. At publication, reserve the displayed address for 7910 and forward public TCP 443 to TCP 8443 there. Confirm access off LAN. Use the [update procedure](operations/RECOVERY.md) for new releases of a deployed stack.
 
 The service UID owns secrets under `~/secrets`, its immutable release selection at `~/app`, and its runtime units. Recovery-key escrow is independent of the same-SSD encrypted repository. Live data and local rollback trees are unencrypted. Physical loss of this SSD can still destroy all local copies.
 

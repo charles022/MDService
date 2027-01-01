@@ -73,7 +73,9 @@ case "$1" in
             status|check) exit 0 ;;
             *) touch unexpected; exit 1 ;;
         esac ;;
-    test) test "${@:2:1}" != -f || [[ $3 != */state/public || -f public ]] ;;
+    test)
+        if [[ ${3:-} == */state/router-* ]]; then touch router-required; exit 1; fi
+        test "${@:2:1}" != -f || [[ $3 != */state/public || -f public ]] ;;
     cmp)
         case "$4" in
             */private) cmp -s private .release ;;
@@ -108,6 +110,8 @@ for report in missing disposable stale; do
 done
 operations/launch attest-private complete
 cmp -s private .release
+deny publish </dev/null
+[[ -f router-required ]]
 deny attest-public complete
 deny enroll
 echo 'Unverified publication, enrollment, failed recovery, stale releases and disposable attestations blocked.'

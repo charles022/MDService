@@ -2,6 +2,12 @@
 
 Run the examples from the reviewed MDService checkout. Commands beginning with `operations/as-service` switch to the locked service UID. Its home is `/var/lib/mdservice`. Do not use the company vault or its keys.
 
+## Private commissioning
+
+`make commission` installs `mdservice-commission.service` and `mdservice-commission.path` in the lingering service account. They run independently of the application target so its backup restart does not stop commissioning. Successful stages are recorded under `~/commission/RELEASE` in the service home. The pinned job stops on an active release mismatch, recovery, publication, enrollment, cleanup or attestation. It cannot update a deployment.
+
+Use `make status` for the last stage and `make resume` to retry unfinished work. The operator can signal only this job through `/var/lib/mdservice-commission/request` and read a timestamped status. No sudoers rule is installed. To suspend unfinished commissioning before manual recovery, run `operations/as-service systemctl --user disable --now mdservice-commission.path mdservice-commission.service` after confirming no backup is running. To rearm the same installed job, enable those two units with `--now` instead. Keep the completion markers and the private data intact.
+
 ## What is protected
 
 The current application tree lives under `/data/MDService/live/current`. Its single Btrfs subvolume holds PostgreSQL, Nextcloud's configuration and originals, membership and invitation state, Jellyfin configuration and indexing data, household credentials, hard links, the authorization journal, device registry and release identifier. Both live and local rollback trees are unencrypted. Redis, transcode caches, generated units, independent backup credentials, Cloudflare, TLS and SMTP setup files live outside the snapshot. A configured Nextcloud instance can contain SMTP credentials, so protect restored trees as carefully as the running service.

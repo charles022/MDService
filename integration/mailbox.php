@@ -21,7 +21,7 @@ while ($client = stream_socket_accept($socket, -1)) {
 			}
 			if (preg_match('/^([a-f0-9]{64})\r?$/m', quoted_printable_decode($body), $match)) {
 				file_put_contents('/io/invitation', $match[1]);
-			} elseif (preg_match('/^([a-f0-9]{10})\r?$/m', quoted_printable_decode($body), $match)) {
+			} elseif (preg_match('/^([a-f0-9]{10}|[a-f0-9]{32})\r?$/m', quoted_printable_decode($body), $match)) {
 				file_put_contents('/io/receipt', $match[1]);
 			}
 		}

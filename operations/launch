@@ -6,6 +6,20 @@ cd "$(dirname "$0")/.."
 fail() { echo "$*" >&2; exit 1; }
 service() { operations/as-service "$@"; }
 stack() { service operations/stack "$@"; }
+confirm_router() {
+    local lan device confirmed
+    lan=$(ip -j -4 route get 1.1.1.1 | jq -er '.[0].prefsrc')
+    device=$(ip -j -4 route get 1.1.1.1 | jq -er '.[0].dev')
+    [[ $lan =~ ^[0-9.]+$ && $device =~ ^[a-zA-Z0-9._-]+$ ]] || fail 'Check the LAN route.'
+    if service test -f "/var/lib/mdservice/state/router-$lan"; then return; fi
+    [[ -t 0 && -t 1 ]] || fail 'Confirm router settings in a private terminal before publication.'
+    printf 'Reserve %s for 7910 (%s, MAC %s) on the router.\n' "$lan" "$device" "$(cat "/sys/class/net/$device/address")"
+    printf 'Forward public TCP 443 to %s TCP 8443. Leave TCP 80 and management ports closed.\n' "$lan"
+    read -r -p 'Type the reserved LAN address to confirm the router settings. ' confirmed
+    [[ $confirmed == "$lan" && $(ip -j -4 route get 1.1.1.1 | jq -er '.[0].prefsrc') == "$lan" ]] ||
+        fail 'Router changes unconfirmed. Publication stopped.'
+    service touch "/var/lib/mdservice/state/router-$lan"
+}
 firewall() {
     local interface zone
     interface=$(ip -j -4 route get 1.1.1.1 | jq -er '.[0].dev')
@@ -60,6 +74,7 @@ case ${1:-} in
     publish)
         service cmp -s .release /var/lib/mdservice/verified/private || fail 'Complete and review private production checks first.'
         stack status
+        confirm_router
         firewall
         if ! stack publish || ! service operations/cloud update; then
             stack private

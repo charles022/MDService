@@ -4,7 +4,7 @@ Updated 2027-01-01
 
 ## State
 
-7910 completed host preparation, Cloudflare reads, SMTP login and backup key confirmation. Initial certificate issuance stopped when the container resolver returned NXDOMAIN for both DNS-01 checks. Resume with `make commission` from the updated main branch. The new release checks the authoritative servers directly. An unbuilt installation with empty storage can resume after key confirmation. Preserve the unrelated company deployment and its working-tree changes.
+7910 completed host preparation, Cloudflare reads, SMTP login and backup key confirmation. Initial certificate issuance stopped when the container resolver returned NXDOMAIN for both DNS-01 checks. The new release checks the authoritative servers directly. A release-pinned systemd user job now runs the private phase. Check `make status` first. If uninstalled, the operator must authorize installation once. Preserve the unrelated company deployment and its working-tree changes.
 
 ## Read first
 
@@ -22,14 +22,14 @@ cd /home/chuck/MDService
 make commission
 ```
 
-Use interactive sudo. Expect the saved Cloudflare and SMTP credentials and confirmed key to be reused. Follow the reservation, TCP forwarding and mailbox confirmation prompts after issuance. Never paste credentials, recovery or verification codes into chat.
+After the single local sudo step the operator may disconnect. Saved credentials remain with the locked account. Use `make status` and `make resume` without sudo. When waiting for delivery, verify the newest **MoranData Files delivery check** in the configured test inbox and supply its code via private stdin to `make confirm-mail`. Never paste credentials, recovery or verification codes into chat. Router confirmation is deferred to publication.
 
 ## Resume
 
 The plan is approved. Begin executing Phase 2 immediately once prerequisites are available. Do not enable invitations during testing.
 
-1. Check the active service release and private status. If commissioning stopped, identify the last successful step and resolve the specific failure. A missing recent backup is expected before the first successful production backup.
-2. Run the service-account synthetic seed and probe described in the launch runbook. The probe is private even when the host is online. Repeat the rest of the production suite, including actual confined NVENC on 7910 and a verified production restore and rollback. Refresh the backup and review private evidence before publication.
+1. The commissioning service checks credentials, requests the certificate, starts the private stack, seeds synthetic identities, probes playback and isolation, verifies an encrypted backup and repeats the probe after restart. Check the stage before repeating work. The first successful backup clears the expected missing-backup condition.
+2. Complete the rest of the production suite in the launch runbook, including actual confined NVENC on 7910 and a verified production restore and rollback. Refresh the backup and review private evidence before publication. Completion of the job does not attest to all launch checks.
 3. Check public access from a genuinely external connection. Record available physical client coverage. Clean up generated identities before enrolling real users. Preserve the release identity until attestation is complete, then update the verification record and this handoff.
 
 ## Working knowledge

@@ -39,6 +39,10 @@ Commissioning reached certificate issuance after SMTP login and backup key confi
 
 The pinned Lego and Pebble test reproduced the failure with a recursive server returning NXDOMAIN while the authoritative server had the correct TXT records. Issuance and renewal passed after removing the recursive TXT wait. Authoritative checks and CA validation remain enabled. Release tests cover a confirmed key with empty storage, a mismatched confirmation and an existing repository. Real issuance and Nextcloud delivery remain pending.
 
+## 2027-01-01 · Background commissioning
+
+`make verify-commission` installed temporary units in the checkout owner's real systemd user manager with isolated stage substitutes. A failure exhausted three attempts. A request resumed only unfinished work, the enrollment guard stopped the job, a mailbox response completed it and a later start skipped completed work. `make verify-accounts` exercised the separate mail request and confirmation against a disposable Nextcloud SMTP sink, including rejection of an incorrect response. `make verify-cloud` covered saved credentials, a changed backup key and the pre-firewall router gate. `make verify-provision` passed the private TOTP and playback probe. The service-account installation and live commissioning require the one-time privileged activation.
+
 ## Production evidence still required
 
 The [approved plan](PLAN.md) and [launch runbook](operations/LAUNCH.md) define the remaining gates. No production deployment, trusted public TLS, real Cloudflare record or real SMTP delivery has been attested. Verify service-UID confinement, actual GPU operation, boot recovery, timer execution, pressure behavior on the live SSD, private acceptance, production recovery, external unaided access and physical mobile and TV coverage. The migration drill used a temporary filesystem. No separate physical backup SSD was installed. Live storage is unencrypted and the default encrypted repository shares the SSD. Same-device failure can destroy both.

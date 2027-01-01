@@ -73,3 +73,15 @@ if ! service test -e "$release/.release"; then
 fi
 service "$release/operations/select-release" "$data" "$revision" "${1:-}"
 echo 'Host prepared. No inbound firewall changes or public listeners enabled.'
+if [[ ${1:-} == --commission ]]; then
+    # The operator may signal the installed job and read its stage. Neither
+    # account can replace these files or supply commands for the other to run.
+    control=/var/lib/mdservice-commission
+    install -d -o root -g mdservice -m 0751 "$control"
+    install -o "$SUDO_USER" -g mdservice -m 0640 /dev/null "$control/request"
+    install -o mdservice -g "$(id -gn "$SUDO_USER")" -m 0640 /dev/null "$control/status"
+    runtime=/run/user/$(id -u mdservice)
+    service env -i HOME="$home" USER=mdservice LOGNAME=mdservice XDG_RUNTIME_DIR="$runtime" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" PATH=/usr/local/bin:/usr/bin:/usr/sbin \
+        "$release/operations/commission-service" install
+fi

@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Real user manager and path activation. Isolate all host and service operations.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+sandbox=$(mktemp -d)
+unit=mdservice-lab-commission-$(openssl rand -hex 5)
+units=$XDG_RUNTIME_DIR/systemd/user
+ctl() { systemctl --user "$@"; }
+cleanup() {
+    ctl stop "$unit.path" "$unit.service" >/dev/null 2>&1 || true
+    ctl disable --runtime "$unit.path" "$unit.service" >/dev/null 2>&1 || true
+    ctl reset-failed "$unit.service" >/dev/null 2>&1 || true
+    rm -f "$units/$unit.path" "$units/$unit.service"
+    ctl daemon-reload
+    find "$sandbox" -depth -delete
+}
+trap cleanup EXIT
+revision=$(git rev-parse HEAD)
+home=$sandbox/service
+app=$home/releases/$revision
+control=$sandbox/control
+mkdir -p "$app/operations" "$home"/{secrets,state/budget} "$control" "$units"
+ln -s "$app" "$home/app"
+touch "$control"/{request,status}
+for name in cloudflare.token smtp.json backup.key escrowed; do openssl rand -hex 32 > "$home/secrets/$name"; done
+printf '%s\n' "$revision" > "$app/.release"
+# Render the same units under a disposable prefix with only the paths, UID,
+# retry delays and systemd enablement scope changed.
+sed -e "s|^home=.*|home=$home|" -e "s|^control=.*|control=$control|" \
+    -e "s|^live=.*|live=$home/live|" -e "s|^unit=.*|unit=$unit|" -e "s|^units=.*|units=$units|" \
+    -e 's/\[\[ $(id -un) == mdservice \&\& $HOME == "$home" \&\& /[[ /' \
+    -e 's/ctl enable /ctl enable --runtime /' -e 's/0 60 300/0 0 0/' \
+    -e 's/mdservice.target/default.target/' operations/commission-service > "$app/operations/commission-service"
+sed -e "s|^control=.*|control=$control|" -e 's/$(hostname -s) == 7910/1 == 1/' operations/commission > "$app/operations/commission"
+cat > "$app/operations/stub" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+printf '%s %s\n' "${0##*/}" "${1:-}" >> calls
+case "${0##*/} ${1:-}" in
+    'cloud check'|'acceptance seed'|'probe '|'stack backup'|'stack status') ;;
+    'stack setup') mkdir -p ../../live; cp .release ../../live/ ;;
+    'cloud issue') test -f dns-ready ;;
+    'acceptance mail-service') cmp -s expected - || exit 3 ;;
+    *) touch unexpected; exit 1 ;;
+esac
+STUB
+for name in cloud stack acceptance probe; do cp "$app/operations/stub" "$app/operations/$name"; done
+chmod 700 "$app/operations/"*
+cd "$app"
+wait_status() {
+    local deadline=$((SECONDS+30))
+    until grep -qF "$1" "$control/status" && ! ctl is-active --quiet "$unit.service"; do
+        if ((SECONDS > deadline)); then cat "$control/status"; exit 1; fi
+        sleep 0.1
+    done
+}
+openssl rand -hex 16 | tr -d '\n' > code
+sha256sum < code | cut -d' ' -f1 > expected
+operations/commission-service install </dev/null
+wait_status 'Failed at certificate'
+[[ $(grep -c '^cloud issue$' calls) == 3 ]]
+touch dns-ready
+operations/commission --resume
+wait_status 'Waiting for mailbox confirmation'
+[[ $(grep -c '^cloud check$' calls) == 1 && $(grep -c '^probe ' calls) == 2 ]]
+[[ $(grep -c '^stack backup$' calls) == 1 && ! -f unexpected ]]
+touch "$home/state/budget/enrollment-open"
+operations/commission --resume
+wait_status 'Stopped.'
+unlink "$home/state/budget/enrollment-open"
+operations/commission --resume
+wait_status 'Waiting for mailbox confirmation'
+{ cat code; echo; } | operations/commission --confirm-mail
+wait_status 'Private commissioning complete'
+[[ $(grep -c '^stack setup$' calls) == 1 && ! -e unexpected ]]
+cmp -s expected "$control/request"
+cp calls earlier
+ctl start "$unit.service"
+cmp -s calls earlier
+echo 'User systemd installation, bounded retries, resume, closed enrollment, mail confirmation and completion passed.'

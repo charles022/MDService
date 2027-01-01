@@ -36,6 +36,10 @@ doctor:
 commission:
 	./operations/commission
 
+.PHONY: status resume confirm-mail
+status resume confirm-mail:
+	./operations/commission --$@
+
 verify-accounts:
 	./integration/accounts
 
@@ -47,6 +51,10 @@ verify-cloud:
 	./integration/gates
 	./integration/acme
 
+.PHONY: verify-commission
+verify-commission:
+	./integration/commission
+
 verify-playback:
 	./integration/playback
 
@@ -56,4 +64,4 @@ verify-selinux:
 verify-provision:
 	./integration/provision
 
-verify: test verify-selinux verify-provision verify-cloud verify-accounts verify-playback integration verify-backup verify-deployment
+verify: test verify-selinux verify-commission verify-provision verify-cloud verify-accounts verify-playback integration verify-backup verify-deployment

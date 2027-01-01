@@ -4,6 +4,27 @@ umask 077
 cd "$(dirname "$0")/.."
 fail() { echo "$*" >&2; exit 1; }
 [[ $(hostname -s) == 7910 && $EUID != 0 ]] || fail 'Run on 7910 as the checkout owner.'
+control=/var/lib/mdservice-commission
+case ${1:-} in
+    --status)
+        [[ -r $control/status ]] || fail 'Private commissioning is not installed. Run make commission once.'
+        cat "$control/status"
+        exit ;;
+    --resume|--confirm-mail)
+        [[ -w $control/request && -r $control/status ]] || fail 'Run make commission once to install the background job.'
+        if [[ $1 == --confirm-mail ]]; then
+            grep -q 'Waiting for mailbox confirmation' "$control/status" || fail 'No mail confirmation is pending.'
+            read -rs -p 'Nextcloud test code from the commissioned mailbox (hidden) ' code
+            printf '\n'
+            [[ $code =~ ^[a-f0-9]{32}$ ]] || fail 'Expected the delivery code from the newest test email.'
+            printf '%s' "$code" | sha256sum | cut -d' ' -f1 > "$control/request"
+            unset code
+        else
+            printf 'resume\n' > "$control/request"
+        fi
+        echo 'Request submitted. Check progress with make status.'
+        exit ;;
+esac
 for tool in sudo ip jq podman systemctl loginctl openssl curl firewall-cmd btrfs checkmodule semodule_package semanage rpm2cpio cpio unzip; do
     command -v "$tool" >/dev/null || fail "Install the required host utility $tool."
 done
@@ -18,25 +39,11 @@ if [[ ${1:-} == --check ]]; then
     echo 'Host utilities, storage mount, enforcing SELinux and an IPv4 route are present. No changes made.'
     exit
 fi
-[[ $# == 0 && -t 0 && -t 1 ]] || fail 'Use a private local terminal for make commission.'
+[[ $# == 0 ]] || fail 'Usage: operations/commission [--check|--status|--resume|--confirm-mail]'
 git diff --quiet HEAD -- || fail 'Commission the committed release from a clean checkout.'
-sudo -v
-sudo operations/install-host --commission
-revision=$(git rev-parse HEAD)
-[[ $(operations/as-service cat .release) == "$revision" ]] || fail 'An earlier release is active. Use the documented update procedure.'
-operations/as-service operations/cloud setup
-echo 'Checking the certificate for both names with DNS-01. This can take a few minutes.'
-operations/as-service operations/cloud issue
-if ! operations/as-service test -f "/var/lib/mdservice/state/router-$lan"; then
-    printf 'Reserve %s for 7910 (%s, MAC %s) on the router.\n' "$lan" "$device" "$(cat "/sys/class/net/$device/address")"
-    printf 'Forward public TCP 443 to %s TCP 8443. Leave TCP 80 and management ports closed.\n' "$lan"
-    read -r -p 'Type the reserved LAN address to confirm the router settings. ' confirmed
-    [[ $confirmed == "$lan" && $(ip -j -4 route get 1.1.1.1 | jq -er '.[0].prefsrc') == "$lan" ]] ||
-        fail 'Reservation unconfirmed or LAN address changed. Rerun commissioning.'
-    operations/as-service mkdir -p /var/lib/mdservice/state
-    operations/as-service touch "/var/lib/mdservice/state/router-$lan"
+if [[ -r $control/status ]] && grep -q "^$(git rev-parse HEAD) " "$control/status"; then
+    exec operations/commission --resume
 fi
-operations/as-service operations/stack setup
-operations/as-service operations/acceptance mail
-echo 'Private stack started. Router forwarding still requires independent off-LAN verification.'
-echo 'Enrollment and public DNS publication remain closed.'
+[[ -t 0 && -t 1 ]] || fail 'Use a private local terminal for the one-time service installation.'
+sudo operations/install-host --commission
+echo 'Private commissioning is running under systemd. You can close this terminal and use make status later.'

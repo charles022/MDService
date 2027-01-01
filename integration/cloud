@@ -116,6 +116,16 @@ with tempfile.TemporaryDirectory() as tmp:
         assert terminal.closed
         cloud["setup"]()
         assert smtp.call_count == 2
+        with patch.object(sys.stdin, "isatty", return_value=False):
+            cloud["check_saved"]()
+            assert smtp.call_count == 3
+            write(key, secrets.token_hex(32).encode())
+            try:
+                cloud["check_saved"]()
+                raise AssertionError("background job accepted an unconfirmed key")
+            except SystemExit as failure:
+                assert "confirmation" in str(failure)
+            assert smtp.call_count == 3
 print("Recommissioning validated saved SMTP settings and required escrow for a changed key.")
 
 # Interrupt setup after the Cloudflare check, then resume without entering the token again.
