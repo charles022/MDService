@@ -109,11 +109,14 @@ def certificate():
     image = next(line.split("=", 1)[1] for line in Path("integration/images.env").read_text().splitlines()
                  if line.startswith("LEGO_IMAGE="))
     # Lego 5 uses the same idempotent run command for issuance and renewal.
-    command = ["podman", "run", "--rm", "-v", f"{acme}:/acme:Z",
+    # The local resolver caches NXDOMAIN longer than the challenge timeout.
+    # Wait for the TXT record on every authoritative server, independent of that cache.
+    command = ["podman", "run", "--rm", "--log-driver=none", "-v", f"{acme}:/acme:Z",
                "-v", f"{TOKEN}:/token:ro,Z", "-e", "CF_DNS_API_TOKEN_FILE=/token",
                "-e", "CF_ZONE_API_TOKEN_FILE=/token", "-e", "LEGO_EMAIL",
                image, "run", "--server", "letsencrypt", "--accept-tos", "--path", "/acme",
-               "--dns", "cloudflare", "--domains", DOMAINS[0], "--domains", DOMAINS[1]]
+               "--dns", "cloudflare", "--dns.propagation.disable-rns",
+               "--domains", DOMAINS[0], "--domains", DOMAINS[1]]
     subprocess.run(command, env=dict(os.environ, LEGO_EMAIL=json.loads(read(MAIL))["recipient"]),
                    check=True, capture_output=True)
     base = acme / "certificates" / DOMAINS[0]
@@ -126,6 +129,22 @@ def certificate():
     tls.mkdir(exist_ok=True)
     write(tls / "key.pem", Path(key).read_bytes())
     write(tls / "cert.pem", Path(crt).read_bytes())
+
+
+def certificate_failure(error):
+    # Provider output can contain challenge data. Only report fixed messages.
+    if error.cmd[0] == "openssl":
+        return "Certificate chain or hostname verification failed."
+    if error.returncode in (125, 126, 127):
+        return "Podman could not start Lego. Check image access, volumes and SELinux."
+    detail = ((error.stderr or b"") + (error.stdout or b"")).lower()
+    if b"ratelimited" in detail or b"rate limit" in detail:
+        return "Certificate request rate limited. Pause before retrying."
+    if b"time limit exceeded" in detail or b"nxdomain" in detail:
+        return "DNS-01 propagation failed. Check TXT visibility on the authoritative nameservers."
+    if b"cloudflare:" in detail:
+        return "Cloudflare DNS challenge failed. Check connectivity, Zone Read and DNS Edit on morandata.com."
+    return f"Lego exited with status {error.returncode}. Check DNS and certificate authority connectivity."
 
 
 def prompt(label):
@@ -267,5 +286,7 @@ if __name__ == "__main__":
         with (ROOT / "cloud.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             tasks[sys.argv[1]]()
-    except (OSError, KeyError, ValueError, subprocess.CalledProcessError, EOFError, smtplib.SMTPException) as failure:
+    except subprocess.CalledProcessError as failure:
+        sys.exit(certificate_failure(failure))
+    except (OSError, KeyError, ValueError, EOFError, smtplib.SMTPException) as failure:
         sys.exit(f"Cloud {sys.argv[1]} failed ({type(failure).__name__}). Check connectivity, credentials and service state.")

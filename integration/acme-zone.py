@@ -8,7 +8,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
-from dnslib import A, NS, QTYPE, RR, SOA, TXT
+from dnslib import A, NS, QTYPE, RCODE, RR, SOA, TXT
 from dnslib.server import BaseResolver, DNSLogger, DNSServer
 
 zone = 'mdservice.test'
@@ -21,6 +21,9 @@ created = deleted = 0
 
 
 class DNS(BaseResolver):
+    def __init__(self, stale=False):
+        self.stale = stale
+
     def resolve(self, request, handler):
         result = request.reply()
         name = str(request.q.qname).lower().rstrip('.')
@@ -33,6 +36,10 @@ class DNS(BaseResolver):
             case QTYPE.A if name == 'localhost':
                 answer = A('127.0.0.1')
             case QTYPE.TXT if name in names:
+                if self.stale:
+                    result.header.aa = 0
+                    result.header.rcode = RCODE.NXDOMAIN
+                    return result
                 for data in records.copy().values():
                     if data['name'] == name:
                         answer = TXT(data['content'].strip('"'))
@@ -116,6 +123,8 @@ else:
 
 for tcp in (True, False):
     DNSServer(DNS(), address='127.0.0.1', tcp=tcp, logger=DNSLogger(log='error')).start_thread()
+    # The recursive resolver still caches NXDOMAIN after the authority has the new TXT.
+    DNSServer(DNS(stale=True), address='127.0.0.2', tcp=tcp, logger=DNSLogger(log='error')).start_thread()
 server = HTTPServer(('127.0.0.1', 8080), Cloudflare)
 save_counts()
 server.serve_forever()

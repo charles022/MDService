@@ -1,10 +1,10 @@
 # Handoff — MDService commissioning and launch
 
-Updated 2026-12-31
+Updated 2027-01-01
 
 ## State
 
-The first commissioning run prepared 7910 and saved the Cloudflare token after the zone and DNS read checks. It stopped on an SMTP disconnect before saving mail settings. Resume with `make commission` from the updated main branch. The installer can switch an unbuilt first installation with empty storage to the new release. Preserve the unrelated company deployment and its working-tree changes.
+7910 completed host preparation, Cloudflare reads, SMTP login and backup key confirmation. Initial certificate issuance stopped when the container resolver returned NXDOMAIN for both DNS-01 checks. Resume with `make commission` from the updated main branch. The new release checks the authoritative servers directly. An unbuilt installation with empty storage can resume after key confirmation. Preserve the unrelated company deployment and its working-tree changes.
 
 ## Read first
 
@@ -22,7 +22,7 @@ cd /home/chuck/MDService
 make commission
 ```
 
-Use interactive sudo. Check for the saved Cloudflare token confirmation. Review the visible mail defaults, press Enter and supply the sending account's Google app password. Save the backup credential in an independent password manager and follow the reservation, TCP forwarding and mailbox confirmation prompts. Retry the same command after a local interruption. Never paste credentials, recovery or verification codes into chat.
+Use interactive sudo. Expect the saved Cloudflare and SMTP credentials and confirmed key to be reused. Follow the reservation, TCP forwarding and mailbox confirmation prompts after issuance. Never paste credentials, recovery or verification codes into chat.
 
 ## Resume
 

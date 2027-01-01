@@ -13,7 +13,7 @@ cd "$sandbox"
 export HOME="$sandbox/service"
 prior=$(openssl rand -hex 20)
 next=$(cat .release)
-mkdir -p "$HOME"/{secrets,releases/"$prior",releases/"$next"} data/{repository,live}
+mkdir -p "$HOME"/{secrets,releases/"$prior",releases/"$next"} data/{repository,live,snapshots}
 printf '%s\n' "$prior" > "$HOME/releases/$prior/.release"
 cp .release "$HOME/releases/$next/"
 operations/select-release "$sandbox/data" "$prior"
@@ -31,6 +31,27 @@ done
 operations/select-release "$sandbox/data" "$next" --commission
 operations/select-release "$sandbox/data" "$next" --commission
 cmp -s "$HOME/app/.release" .release
+# Certificate issuance can fail after setup has saved and confirmed the backup key.
+fresh=$(openssl rand -hex 20)
+mkdir "$HOME/releases/$fresh"
+printf '%s\n' "$fresh" > "$HOME/releases/$fresh/.release"
+openssl rand -hex 32 | tr -d '\n' > "$HOME/secrets/backup.key"
+openssl rand -hex 32 > "$HOME/secrets/escrowed"
+if operations/select-release "$sandbox/data" "$fresh" --commission 2>/dev/null; then
+    echo 'An unconfirmed key allowed a release switch.' >&2
+    exit 1
+fi
+sha256sum < "$HOME/secrets/backup.key" | cut -c1-64 | tr -d '\n' > "$HOME/secrets/escrowed"
+cp -a "$HOME/secrets" before
+touch data/repository/config
+if operations/select-release "$sandbox/data" "$fresh" --commission 2>/dev/null; then
+    echo 'An existing repository allowed a release switch.' >&2
+    exit 1
+fi
+unlink data/repository/config
+operations/select-release "$sandbox/data" "$fresh" --commission
+[[ $(cat "$HOME/app/.release") == "$fresh" ]]
+diff -qr before "$HOME/secrets" >/dev/null
 echo 'An interrupted first install can resume on a new release. Existing deployments stay pinned.'
 
 cat >git <<'CHECK'

@@ -33,6 +33,12 @@ The operator's installer completed host preparation and the Cloudflare zone and 
 
 `make doctor`, `operations/commission --check`, `make verify-cloud` and `make verify-provision` passed. The release tests cover interrupted first installs and refusal to switch deployed storage. A separate pseudo-terminal test used generated secrets and a local TLS SMTP server to check visible defaults, hidden input, disconnect handling, token reuse and login. `MDS_GPU_LABEL=type:mdservice_gpu_t make verify-gpu` passed on the RTX 3060 Ti under the checkout owner. The service account still needs its own production playback check.
 
+## 2027-01-01 · 7910 · DNS-01 retry
+
+Commissioning reached certificate issuance after SMTP login and backup key confirmation. The container's recursive resolver returned NXDOMAIN for both TXT challenges until Lego timed out. Both authoritative Cloudflare nameservers answered directly from a rootless container. Neither showed leftover challenge TXT answers after cleanup.
+
+The pinned Lego and Pebble test reproduced the failure with a recursive server returning NXDOMAIN while the authoritative server had the correct TXT records. Issuance and renewal passed after removing the recursive TXT wait. Authoritative checks and CA validation remain enabled. Release tests cover a confirmed key with empty storage, a mismatched confirmation and an existing repository. Real issuance and Nextcloud delivery remain pending.
+
 ## Production evidence still required
 
 The [approved plan](PLAN.md) and [launch runbook](operations/LAUNCH.md) define the remaining gates. No production deployment, trusted public TLS, real Cloudflare record or real SMTP delivery has been attested. Verify service-UID confinement, actual GPU operation, boot recovery, timer execution, pressure behavior on the live SSD, private acceptance, production recovery, external unaided access and physical mobile and TV coverage. The migration drill used a temporary filesystem. No separate physical backup SSD was installed. Live storage is unencrypted and the default encrypted repository shares the SSD. Same-device failure can destroy both.

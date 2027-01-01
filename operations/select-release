@@ -7,6 +7,14 @@ revision=$2
 release=$HOME/releases/$revision
 app=$HOME/app
 empty_dir() { [[ $(find "$1" -maxdepth 0 -type d -empty) == "$1" ]]; }
+initial_key_ready() {
+    local key=$HOME/secrets/backup.key receipt=$HOME/secrets/escrowed digest
+    [[ ! -L $key && ! -L $receipt ]] || return 1
+    if [[ ! -e $key && ! -e $receipt ]]; then return 0; fi
+    [[ -f $key && -s $key && -f $receipt && -s $receipt ]] || return 1
+    digest=$(sha256sum < "$key") || return 1
+    [[ ${digest%% *} == "$(<"$receipt")" ]]
+}
 [[ $revision =~ ^[a-f0-9]{40}$ && $(cat "$release/.release") == "$revision" ]]
 exec 9>>"$HOME/secrets/cloud.lock"
 flock -n 9 || { echo 'Another cloud setup or certificate operation is running.' >&2; exit 1; }
@@ -17,11 +25,12 @@ elif [[ $(readlink "$app") != "$release" ]]; then
         echo "Release staged. Run operations/as-service operations/stack update $revision to activate."
         exit
     fi
-    # An interrupted credential prompt can leave app pinned before there is a stack to update.
+    # Both credential entry and DNS-01 happen before there is a stack to update.
     if [[ ! -L $app || $(readlink "$app") != "$HOME/releases/$(cat "$app/.release")" ||
-          -e $app/.built || -e $HOME/state || -e $HOME/secrets/backup.key ||
+          -e $app/.built || -e $HOME/state ||
           -e $HOME/.config/containers/systemd || -e $HOME/verified ]] ||
-       ! empty_dir "$data/live" || ! empty_dir "$data/repository"; then
+       ! empty_dir "$data/live" || ! empty_dir "$data/repository" ||
+       ! empty_dir "$data/snapshots" || ! initial_key_ready; then
         echo 'An earlier deployment exists. Use the documented update or recovery procedure.' >&2
         exit 1
     fi

@@ -25,6 +25,7 @@ sudo operations/install-host --commission
 revision=$(git rev-parse HEAD)
 [[ $(operations/as-service cat .release) == "$revision" ]] || fail 'An earlier release is active. Use the documented update procedure.'
 operations/as-service operations/cloud setup
+echo 'Checking the certificate for both names with DNS-01. This can take a few minutes.'
 operations/as-service operations/cloud issue
 if ! operations/as-service test -f "/var/lib/mdservice/state/router-$lan"; then
     printf 'Reserve %s for 7910 (%s, MAC %s) on the router.\n' "$lan" "$device" "$(cat "/sys/class/net/$device/address")"

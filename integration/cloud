@@ -68,6 +68,8 @@ with tempfile.TemporaryDirectory() as temp:
             return run(command, **kwargs)
         assert token not in repr(command) and image in command
         assert "CF_DNS_API_TOKEN_FILE=/token" in command
+        assert "--log-driver=none" in command
+        assert [arg for arg in command if arg.startswith("--dns.propagation.")] == ["--dns.propagation.disable-rns"]
         for arg in command[command.index(image) + 2:]:
             if arg.startswith("--"):
                 assert arg in help_text
@@ -83,6 +85,16 @@ with tempfile.TemporaryDirectory() as temp:
         assert first != (root / "tls/cert.pem").read_bytes()
         assert (root / "tls/key.pem").stat().st_mode & 0o077 == 0
 print("Offline DNS creation, conflict refusal, update, pinned Lego options and simulated certificate rotation passed.")
+
+for program, code, reason, expected in [
+    ("podman", 1, "time limit exceeded: recursive nameserver returned NXDOMAIN", "DNS-01"),
+    ("podman", 1, "cloudflare: failed to create TXT record", "DNS Edit"),
+    ("podman", 125, "could not start", "Podman"),
+    ("openssl", 2, "verification failed", "hostname"),
+]:
+    error = subprocess.CalledProcessError(code, [program], stderr=(reason + " " + token).encode())
+    message = cloud["certificate_failure"](error)
+    assert expected in message and token not in message
 
 # A changed key invalidates a previous confirmation. Never display a credential
 # during the test, including on assertion failure.

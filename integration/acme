@@ -73,7 +73,7 @@ def drill(root):
                         '-e', 'LEGO_CA_CERTIFICATES=/server.pem', '-e', 'SSL_CERT_FILE=/server.pem',
                         '-e', 'CLOUDFLARE_BASE_URL=http://127.0.0.1:8080/client/v4',
                         '-e', 'CLOUDFLARE_PROPAGATION_TIMEOUT=15']
-        return run(command + ['--dns.resolvers', '127.0.0.1:53', '--no-random-sleep', *flags], **kwargs)
+        return run(command + ['--dns.resolvers', '127.0.0.2:53', '--no-random-sleep', *flags], **kwargs)
 
     with patch.dict(state, ROOT=root, TOKEN=root / 'token', MAIL=root / 'mail', DOMAINS=domains), \
             patch.dict(os.environ, SSL_CERT_FILE=str(root / 'issuer.pem')), patch('subprocess.run', sandbox):
@@ -111,4 +111,4 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit(f'ACME drill failed at {error.cmd[0]} (exit {error.returncode}).')
     finally:
         run(['podman', 'pod', 'rm', '-f', pod], capture_output=True)
-print('Lego and Pebble passed DNS-01 issuance, wildcard verification, idempotence, failed renewal recovery and TXT cleanup.')
+print('Lego and Pebble passed DNS-01 issuance and renewal with stale recursive DNS, wildcard verification, outage recovery and TXT cleanup.')
